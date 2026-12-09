@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>CBox 手机遥控</title>
+  <link rel="stylesheet" href="/remote.css">
+  <script defer src="/remote.js"></script>
+</head>
+<body>
+<main>
+  <header>
+    <div><h1>CBox 手机遥控</h1><p id="connection">正在连接…</p></div>
+    <button id="disconnect" hidden>断开</button>
+  </header>
+  <nav aria-label="遥控方式">
+    <button data-pane="text" aria-pressed="true">输入</button>
+    <button data-pane="keys" aria-pressed="false">方向键</button>
+    <button data-pane="pointer" aria-pressed="false">触控板</button>
+    <button data-pane="push" aria-pressed="false">推送</button>
+  </nav>
+  <section id="text">
+    <label id="input-label" for="draft">电视输入框</label>
+    <p id="input-help">先用方向键或触控板选中 CBox 输入框。</p>
+    <textarea id="draft" rows="5" maxlength="12000" spellcheck="false"></textarea>
+    <button class="primary" id="send" disabled>发送到电视</button>
+  </section>
+  <section id="push" hidden>
+    <label for="push-url">播放地址</label>
+    <textarea id="push-url" rows="2" maxlength="4096" placeholder="https://example.org/video.mp4" spellcheck="false"></textarea>
+    <button class="primary" id="push-send" disabled>推送播放</button>
+  </section>
+  <section id="keys" hidden>
+    <div class="dpad">
+      <button class="up" data-direction="up" aria-label="向上">▲</button>
+      <button class="left" data-direction="left" aria-label="向左">◀</button>
+      <button class="ok primary" data-key="ok">确认</button>
+      <button class="right" data-direction="right" aria-label="向右">▶</button>
+      <button class="down" data-direction="down" aria-label="向下">▼</button>
+    </div>
+    <div class="row"><button data-key="back">返回</button><button data-key="media">播放／暂停</button></div>
+  </section>
+  <section id="pointer" hidden>
+    <p>单指滑动移动光标，轻点选择，双指滑动滚动。拖动时先把光标移到控件，再开启拖动。</p>
+    <div id="pad" tabindex="0" role="group" aria-label="触控板">在此滑动</div>
+    <div class="row">
+      <button id="tap">点击</button><button id="drag" aria-pressed="false">拖动</button><button data-key="back">返回</button>
+    </div>
+  </section>
+  <p id="feedback" role="status"></p>
+</main>
+</body>
+</html>

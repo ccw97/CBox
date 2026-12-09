@@ -1,0 +1,307 @@
+apply plugin: 'com.android.application'
+
+def upgradeRegistry = file('version-upgrades.txt')
+def readUpgradeIds = {
+    def ids = upgradeRegistry.readLines('UTF-8').collect { it.trim() }
+            .findAll { it && !it.startsWith('#') }
+    if (ids.any { !(it ==~ /[A-Za-z0-9][A-Za-z0-9_.-]*/) } || ids.size() != ids.toSet().size()) {
+        throw new GradleException('升级清单含无效或重复编号')
+    }
+    return ids
+}
+def upgrades = readUpgradeIds()
+def versionLabel = { List<String> ids ->
+    def milestone = ids.indexOf('release-1.1.0')
+    milestone < 0 ? "1.0.${ids.size()}" : "1.1.${ids.size() - milestone - 1}"
+}
+
+tasks.register('registerUpgrade') {
+    group = 'versioning'
+    doLast {
+        def id = providers.gradleProperty('upgradeId').orNull
+        if (id == null || !(id ==~ /[A-Za-z0-9][A-Za-z0-9_.-]*/)) {
+            throw new GradleException('请通过 -PupgradeId=编号 指定升级')
+        }
+        def lockFile = layout.buildDirectory.file('version-upgrades.lock').get().asFile
+        lockFile.parentFile.mkdirs()
+        new RandomAccessFile(lockFile, 'rw').withCloseable { handle ->
+            handle.channel.lock().withCloseable {
+                def ids = readUpgradeIds()
+                if (!ids.contains(id)) {
+                    def temp = new File(upgradeRegistry.parentFile, 'version-upgrades.txt.tmp')
+                    temp.setText(upgradeRegistry.getText('UTF-8').trim() + '\n' + id + '\n', 'UTF-8')
+                    java.nio.file.Files.move(temp.toPath(), upgradeRegistry.toPath(),
+                            java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                }
+                logger.lifecycle("已登记 ${versionLabel(readUpgradeIds())}，请另行运行构建任务")
+            }
+        }
+    }
+}
+
+android {
+    compileSdkVersion 33
+
+    defaultConfig {
+        applicationId 'com.tvcbox.app'
+        targetSdkVersion 28
+        versionCode 6 + upgrades.size()
+        versionName versionLabel(upgrades)
+        multiDexEnabled true
+        //设置room的Schema的位置
+        javaCompileOptions {
+            annotationProcessorOptions {
+                arguments = ["room.schemaLocation": "$projectDir/schemas".toString()]
+            }
+        }
+    }
+
+    packagingOptions {
+        exclude 'META-INF/DEPENDENCIES'
+        exclude 'META-INF/beans.xml'
+    }
+
+    flavorDimensions "mode"
+    productFlavors {
+        java {
+            dimension "mode"
+            minSdkVersion 19
+            ndk {
+                //noinspection ChromeOsAbiSupport
+                abiFilters 'armeabi-v7a', 'arm64-v8a'
+            }
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+        java32 {
+            dimension "mode"
+            minSdkVersion 19
+            ndk {
+                //noinspection ChromeOsAbiSupport
+                abiFilters 'armeabi-v7a'
+            }
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+        java64 {
+            dimension "mode"
+            minSdkVersion 21
+            ndk {
+                abiFilters 'arm64-v8a'
+            }
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+        python {
+            dimension "mode"
+            minSdkVersion 19
+            ndk {
+                //noinspection ChromeOsAbiSupport
+                abiFilters 'armeabi-v7a', 'arm64-v8a'
+            }
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro', 'proguard-python.pro'
+        }
+        python32 {
+            dimension "mode"
+            minSdkVersion 19
+            ndk {
+                //noinspection ChromeOsAbiSupport
+                abiFilters 'armeabi-v7a'
+            }
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro', 'proguard-python.pro'
+        }
+        python64 {
+            dimension "mode"
+            minSdkVersion 21
+            ndk {
+                abiFilters 'arm64-v8a'
+            }
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro', 'proguard-python.pro'
+        }
+    }
+
+    sourceSets {
+        java {
+            java.srcDirs += 'src/normal/java'
+        }
+        java32 {
+            java.srcDirs += 'src/normal/java'
+        }
+        java64 {
+            java.srcDirs += 'src/normal/java'
+        }
+        python32 {
+            java.srcDirs += 'src/python/java'
+        }
+        python64 {
+            java.srcDirs += 'src/python/java'
+        }
+    }
+
+    // ==========================================================
+    //  签名配置
+    //  从 gradle.properties 读取（本地/CI 都走同一套）：
+    //    RELEASE_STORE_FILE / RELEASE_KEY_ALIAS
+    //    RELEASE_STORE_PASSWORD / RELEASE_KEY_PASSWORD
+    //  这四项没配齐就完全不签名（debug 包照常构建）。
+    //  注意：仓库里不再存放 keystore，上游自带的公开弱口令
+    //  TVBoxOSC.jks 已删除，CI 改用 GitHub Secrets 注入。
+    // ==========================================================
+    // 本地发布走 keystore.properties（已在 .gitignore），CI 走项目属性。
+    // 项目属性优先级更高，所以 GitHub Secrets 注入的那条链路完全不受影响。
+    def localSigning = new Properties()
+    def localSigningFile = rootProject.file('keystore.properties')
+    if (localSigningFile.exists()) {
+        localSigningFile.withInputStream { localSigning.load(it) }
+    }
+    def signingValue = { String name ->
+        def v = project.findProperty(name)
+        if (v != null && !v.toString().trim().isEmpty()) return v.toString().trim()
+        def l = localSigning.getProperty(name)
+        return (l != null && !l.trim().isEmpty()) ? l.trim() : null
+    }
+    def releaseStoreFile = signingValue('RELEASE_STORE_FILE')
+    def releaseKeyAlias = signingValue('RELEASE_KEY_ALIAS')
+    def releaseStorePassword = signingValue('RELEASE_STORE_PASSWORD')
+    def releaseKeyPassword = signingValue('RELEASE_KEY_PASSWORD')
+    def hasReleaseSigning = releaseStoreFile && releaseKeyAlias
+            && releaseStorePassword && releaseKeyPassword
+    if (hasReleaseSigning) {
+        signingConfigs {
+            release {
+                // 先按仓库根解析（本地 keystore.properties 的路径），
+                // 再退回按 app 模块解析（CI 写的是 ./TVBoxOSC.jks，落在 app/ 下）。
+                def rootResolved = rootProject.file(releaseStoreFile)
+                storeFile rootResolved.exists() ? rootResolved : file(releaseStoreFile)
+                keyAlias releaseKeyAlias
+                storePassword releaseStorePassword
+                keyPassword releaseKeyPassword
+                enableV1Signing true
+                enableV2Signing true
+            }
+        }
+    } else {
+        // ★ 真机实测需要「能装上的 release 包」：未签名 APK adb 装不上。
+        //   没有正式密钥时改用 AGP 默认的 debug keystore 签名，
+        //   既保证可安装，也与设备上已装的 debug 包签名一致（可直接覆盖、不丢数据）。
+        //   正式发布仍必须配齐 RELEASE_* 四项，走上面的 signingConfigs.release。
+        logger.warn('[signing] 未配置 RELEASE_* 四项，release 将复用 debug keystore 签名（仅供真机实测）')
+    }
+
+    buildTypes {
+        debug {
+            minifyEnabled false
+        }
+        release {
+            minifyEnabled true
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            } else {
+                signingConfig signingConfigs.debug
+            }
+        }
+    }
+
+    // 禁用 ABI 分割
+    splits {
+        abi {
+            enable false // 禁用 ABI 分割
+        }
+    }
+
+    // ★ 命名规范（用户 11-17 定稿）：本工程基于 TVBox 修改，产物名保留 TVBox 血统，
+    //   再加自有标识 CBox 与版本号 → TVBox-CBox_v<version>_<buildType>-<flavor>.apk。
+    //   保留 buildType/flavor 后缀，避免 6 个 flavor 同名互相覆盖。
+    def appVersionName = defaultConfig.versionName ?: 'unknown'
+    applicationVariants.configureEach { variant ->
+        variant.outputs.configureEach { output ->
+            def flavorNames = variant.productFlavors.collect { it.name }.join('-')
+            def fileName = "TVBox-CBox_v${appVersionName}_${variant.buildType.name}-${flavorNames}.apk"
+            outputFileName = fileName
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    lintOptions {
+        checkReleaseBuilds false
+        abortOnError false
+    }
+
+    testOptions {
+        // JVM 单测里 android.util.Log 等框架方法是 stub，会抛
+        // "Method ... not mocked"。返回默认值即可让纯逻辑测试跑起来。
+        unitTests.returnDefaultValues = true
+    }
+//    dexOptions {
+//        javaMaxHeapSize "4g"
+//        additionalParameters += '--multi-dex'
+//        additionalParameters += '--set-max-idx-number=48000'
+//        additionalParameters += '--minimal-main-dex'
+//    }
+}
+
+repositories {
+
+}
+dependencies {
+    api fileTree(dir: "libs", include: ["*.jar","*.aar"])
+
+    implementation 'org.nanohttpd:nanohttpd:2.3.1'
+    implementation 'org.fourthline.cling:cling-core:2.1.2'
+    implementation 'org.fourthline.cling:cling-support:2.1.2'
+    compileOnly 'javax.enterprise:cdi-api:1.2'
+    compileOnly 'javax.inject:javax.inject:1'
+    compileOnly 'javax.annotation:javax.annotation-api:1.3.2'
+    compileOnly 'javax.servlet:javax.servlet-api:3.1.0'
+    implementation 'com.google.zxing:core:3.3.0'
+    implementation 'androidx.appcompat:appcompat:1.3.0'
+    implementation 'androidx.media:media:1.2.1'
+    implementation 'androidx.constraintlayout:constraintlayout:2.0.4'
+    implementation 'androidx.lifecycle:lifecycle-extensions:2.2.0'
+    implementation 'androidx.recyclerview:recyclerview:1.2.1'
+//    implementation files('libs/thunder.jar')
+//    implementation files('libs/commons-lang3-3.12.0.jar')
+
+
+    implementation 'com.squareup.okhttp3:okhttp:3.12.11'
+    annotationProcessor 'androidx.room:room-compiler:2.3.0'
+    implementation 'androidx.room:room-runtime:2.3.0'
+    implementation 'androidx.multidex:multidex:2.0.1'
+    implementation 'com.squareup.okio:okio:2.8.0'
+    implementation 'com.github.CymChad:BaseRecyclerViewAdapterHelper:2.9.45-androidx'
+    implementation 'com.kingja.loadsir:loadsir:1.3.8'
+    implementation 'com.google.code.gson:gson:2.10.1'
+    implementation 'com.squareup.picasso:picasso:2.71828'
+    implementation 'com.github.bumptech.glide:glide:4.16.0'
+    annotationProcessor 'com.github.bumptech.glide:compiler:4.16.0'
+    implementation 'me.jessyan:autosize:1.2.1'
+    implementation('com.thoughtworks.xstream:xstream:1.4.15') {
+        exclude group: 'xmlpull', module: 'xmlpull'
+    }
+    implementation 'org.greenrobot:eventbus:3.2.0'
+    implementation 'com.orhanobut:hawk:2.0.1'
+    implementation 'com.github.ctiao:DanmakuFlameMaster:0.9.25'
+
+    implementation project(":player")
+    implementation project(":quickjs")
+    pythonImplementation project(":pyramid")
+    python32Implementation project(":pyramid")
+    python64Implementation project(":pyramid")
+
+
+    implementation 'com.lzy.net:okgo:3.0.4'
+    // implementation 'com.tencent.bugly:crashreport_upgrade:latest.release'
+    implementation 'com.owen:tv-recyclerview:3.0.0'
+
+    implementation 'com.github.getActivity:XXPermissions:13.6'
+    implementation 'org.jsoup:jsoup:1.14.1'
+    implementation 'com.github.hedzr:android-file-chooser:v1.2.0-final'
+    implementation 'commons-io:commons-io:2.11.0'
+    implementation 'com.googlecode.juniversalchardet:juniversalchardet:1.0.3'
+    implementation 'org.brotli:dec:0.1.2'
+
+    testImplementation 'junit:junit:4.13.2'
+}
+

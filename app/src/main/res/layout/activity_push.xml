@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/rootLayout"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:orientation="vertical">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:layout_marginTop="@dimen/vs_20"
+            android:gravity="center"
+            android:lineSpacingMultiplier="1.5"
+            android:textAlignment="gravity"
+            android:textColor="@color/color_FFFFFF"
+            android:textSize="@dimen/ts_24"
+            android:text="手机连上后，可以在 CBox 内遥控、输入文字和推送播放地址。" />
+
+        <TextView
+            android:id="@+id/pushMobile"
+            android:layout_gravity="center"
+            android:layout_marginTop="@dimen/vs_20"
+            android:text="扫码连接手机"
+            style="@style/LabDialogAction" />
+
+        <TextView
+            android:id="@+id/pushLocal"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:layout_marginTop="@dimen/vs_20"
+            android:background="@drawable/shape_user_focus"
+            android:focusable="true"
+            android:gravity="center"
+            android:padding="@dimen/vs_10"
+            android:text="推送剪贴板内容"
+            android:textColor="@color/color_FFFFFF"
+            android:textSize="@dimen/ts_24" />
+    </LinearLayout>
+</FrameLayout>

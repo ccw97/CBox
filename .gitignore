@@ -1,0 +1,121 @@
+# ==========================================================
+#  TVBoxApp · .gitignore
+#  以 TVBoxApp 规则为基底，合并 TVBoxOS 上游需要的条目。
+#  注意：本仓库用 .gitattributes 统一换行符（仓库内一律 LF）
+# ==========================================================
+
+# ---------- Gradle ----------
+.gradle/
+build/
+!gradle/wrapper/gradle-wrapper.jar
+!gradle/wrapper/gradle-wrapper.properties
+
+# ---------- Android 本机配置（含 SDK 路径，绝不能入库）----------
+local.properties
+keystore.properties
+signing.properties
+release/
+
+# ---------- 构建产物 ----------
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+output.json
+output-metadata.json
+lint-results*.html
+lint-results*.xml
+proguardMapping.txt
+
+# Generated files
+bin/
+gen/
+out/
+
+# ---------- 原生构建 ----------
+.externalNativeBuild/
+.cxx/
+obj/
+
+# ---------- Proguard ----------
+proguard/
+
+# ---------- IDE ----------
+.idea/
+*.iml
+*.iws
+*.ipr
+*.hprof
+.vscode/
+.settings/
+.project
+.classpath
+.navigation/
+captures/
+.idea/workspace.xml
+.idea/tasks.xml
+.idea/gradle.xml
+.idea/assetWizardSettings.xml
+.idea/dictionaries
+.idea/shelf
+.idea/caches
+.idea/modules.xml
+.idea/navEditor.xml
+
+# ---------- 系统 ----------
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+Desktop.ini
+*~
+/LTDecodeSpace
+/adb.exe
+/LTDecodeNew3.exe
+
+# ---------- 日志 / 临时 ----------
+*.log
+*.tmp
+*.bak
+*.swp
+crash-*.log
+.temp/
+.py/
+
+# ---------- 本地工程资料 ----------
+/docs/
+/AGENTS.md
+/.gitmessage
+/.git-build/
+/.github/workflows/test.yml
+
+# ---------- 签名文件 ----------
+# keystore 不入库；上游自带的公开弱口令 keystore 也一并排除
+*.jks
+*.keystore
+*.p12
+*.pem
+
+# ---------- Freeline / fastlane ----------
+freeline.py
+freeline/
+freeline_project_description.json
+fastlane/report.xml
+fastlane/Preview.html
+fastlane/screenshots
+fastlane/test_output
+fastlane/readme.md
+
+# ---------- misc ----------
+vcs.xml
+
+# ---------- lint ----------
+lint/intermediates/
+lint/generated/
+lint/outputs/
+lint/tmp/
+lint/reports/
+update-repo/
