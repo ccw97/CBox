@@ -15,6 +15,7 @@ import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Message;
+import android.text.TextUtils;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
@@ -941,7 +942,6 @@ public class VodController extends BaseController {
         //屏显
         int disPlay = Hawk.get(HawkConfig.SCREEN_DISPLAY, GONE);
         mTopRoot2.setVisibility(disPlay);
-        tv_screen_display.setVisibility(disPlay);
         seekTime.setVisibility(disPlay);
         net_play_speed.setVisibility(disPlay);
         mPlayPauseTime.setVisibility(disPlay);
@@ -950,7 +950,6 @@ public class VodController extends BaseController {
             @Override
             public void onClick(View view) {
                 int disPlay =(Hawk.get(HawkConfig.SCREEN_DISPLAY, GONE) == VISIBLE) ? GONE : VISIBLE;
-                tv_screen_display.setVisibility(disPlay);
                 seekTime.setVisibility(disPlay);
                 net_play_speed.setVisibility(disPlay);
                 if(disPlay==VISIBLE)mPlayPauseTime.setVisibility(disPlay);
@@ -1020,7 +1019,7 @@ public class VodController extends BaseController {
         try {
             float speed = (float) mPlayerConfig.getDouble("sp");
             ArrayList<Float> speeds = new ArrayList<>();
-            float[] speedOptions = {0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.25f, 2.5f, 3.0f};
+            float[] speedOptions = {0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 3.0f};
             for (float value : speedOptions) speeds.add(value);
             int defaultPos = speeds.indexOf(speed);
             SelectDialog<Float> dialog = new SelectDialog<>(mActivity);
@@ -1892,13 +1891,22 @@ public class VodController extends BaseController {
         return false;
     }
 
+    private Object playlistRequest;
+
+    public void cancelPlaylistRequest() {
+        Object request = playlistRequest;
+        playlistRequest = null;
+        if (request != null) OkGo.getInstance().cancelTag(request);
+    }
+
     public void playM3u8(final String url, final HashMap<String, String> headers) {
+        cancelPlaylistRequest();
         if(url.contains("url=")){
             listener.startPlayUrl(url, headers);
             return;
         }
-        OkGo.getInstance().cancelTag("m3u8-1");
-        OkGo.getInstance().cancelTag("m3u8-2");
+        final Object request = new Object();
+        playlistRequest = request;
         final HttpHeaders okGoHeaders = new HttpHeaders();
         if (headers != null) {
             for (Map.Entry<String, String> entry : headers.entrySet()) {
@@ -1906,13 +1914,14 @@ public class VodController extends BaseController {
             }
         }
         OkGo.<String>get(url)
-                .tag("m3u8-1")
+                .tag(request)
                 .headers(okGoHeaders)
                 .execute(new AbsCallback<String>() {
                     @Override
                     public void onSuccess(Response<String> response) {
+                        if (playlistRequest != request) return;
                         String content = response.body();
-                        if (!content.startsWith("#EXTM3U")) {
+                        if (content == null || !content.startsWith("#EXTM3U")) {
                             listener.startPlayUrl(url, headers);
                             return;
                         }
@@ -1921,7 +1930,7 @@ public class VodController extends BaseController {
                             LOG.i("echo-m3u81-to-play");
                             processM3u8Content(url, content, headers);
                         } else {
-                            fetchAndProcessForwardUrl(forwardUrl, headers, okGoHeaders, url);
+                            fetchAndProcessForwardUrl(forwardUrl, headers, okGoHeaders, url, request);
                         }
                     }
 
@@ -1932,6 +1941,7 @@ public class VodController extends BaseController {
 
                     @Override
                     public void onError(Response<String> response) {
+                        if (playlistRequest != request) return;
                         super.onError(response);
                         LOG.e("echo-m3u8请求错误1: " + response.getException());
                         listener.startPlayUrl(url, headers);
@@ -1963,12 +1973,19 @@ public class VodController extends BaseController {
 
     private void processM3u8Content(String url, String content, HashMap<String, String> headers) {
         String basePath = getBasePath(url);
-        RemoteServer.m3u8Content = M3u8.purify(basePath, content);
-        if (RemoteServer.m3u8Content == null || M3u8.currentAdCount==0) {
+        String playlist = M3u8.purify(basePath, content);
+        if (playlist == null || M3u8.currentAdCount == 0) {
             LOG.i("echo-m3u8内容解析：未检测到广告");
             listener.startPlayUrl(url, headers);
         } else {
-            String proxyUrl = ControlManager.get().getAddress(true) + "proxyM3u8";
+            String proxyAddress = ControlManager.get().getAddress(true);
+            if (TextUtils.isEmpty(proxyAddress)) {
+                // 本地服务起不来（端口耗尽等）时不能把净化结果交给播放器，
+                LOG.e("echo-m3u8内容解析：本地代理不可用，放弃去广告直接播放");
+                listener.startPlayUrl(url, headers);
+                return;
+            }
+            String proxyUrl = proxyAddress + RemoteServer.publishHlsPlaylist(playlist);
             listener.onM3u8ProxyUrl(proxyUrl, url);
             listener.startPlayUrl(proxyUrl, headers);
             Toast.makeText(getContext(), "已移除视频广告 "+M3u8.currentAdCount+" 条", Toast.LENGTH_SHORT).show();
@@ -1976,13 +1993,15 @@ public class VodController extends BaseController {
     }
 
     private void fetchAndProcessForwardUrl(final String forwardUrl, final HashMap<String, String> headers,
-                                           HttpHeaders okGoHeaders, final String fallbackUrl) {
+                                           HttpHeaders okGoHeaders, final String fallbackUrl,
+                                           final Object request) {
         OkGo.<String>get(forwardUrl)
-                .tag("m3u8-2")
+                .tag(request)
                 .headers(okGoHeaders)
                 .execute(new AbsCallback<String>() {
                     @Override
                     public void onSuccess(Response<String> response) {
+                        if (playlistRequest != request) return;
                         String content = response.body();
                         LOG.i("echo-m3u82-to-play");
                         processM3u8Content(forwardUrl, content, headers);
@@ -1993,6 +2012,7 @@ public class VodController extends BaseController {
                     }
                     @Override
                     public void onError(Response<String> response) {
+                        if (playlistRequest != request) return;
                         super.onError(response);
                         LOG.e("echo-重定向 m3u8 请求错误: " + response.getException());
                         listener.startPlayUrl(fallbackUrl, headers);
@@ -2069,6 +2089,7 @@ public class VodController extends BaseController {
 
     public void stopOther()
     {
+        cancelPlaylistRequest();
         Thunder.stop(false);//停止磁力下载
         Jianpian.finish();//停止p2p下载
         App.getInstance().setDashData(null);

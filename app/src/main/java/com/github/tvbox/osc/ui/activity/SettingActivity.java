@@ -17,6 +17,7 @@ import com.github.tvbox.osc.base.BaseActivity;
 import com.github.tvbox.osc.base.BaseLazyFragment;
 import com.github.tvbox.osc.ui.adapter.SettingMenuAdapter;
 import com.github.tvbox.osc.ui.adapter.SettingPageAdapter;
+import com.github.tvbox.osc.ui.fragment.LabEntryFragment;
 import com.github.tvbox.osc.ui.fragment.ModelSettingFragment;
 import com.github.tvbox.osc.util.AppManager;
 import com.github.tvbox.osc.util.HawkConfig;
@@ -117,12 +118,15 @@ public class SettingActivity extends BaseActivity {
         currentLiveApi = Hawk.get(HawkConfig.LIVE_API_URL, "");
         List<String> sortList = new ArrayList<>();
         sortList.add("设置其他");
+        // 方案 6.2：新增设置分组「源实验室」（不是往 ModelSettingFragment 里塞一行）
+        sortList.add("源实验室");
         sortAdapter.setNewData(sortList);
         initViewPager();
     }
 
     private void initViewPager() {
         fragments.add(ModelSettingFragment.newInstance());
+        fragments.add(LabEntryFragment.newInstance());
         pageAdapter = new SettingPageAdapter(getSupportFragmentManager(), fragments);
         mViewPager.setAdapter(pageAdapter);
         mViewPager.setCurrentItem(0);

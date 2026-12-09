@@ -1,7 +1,5 @@
 package com.github.tvbox.osc.viewmodel;
 
-import android.content.Context;
-import android.content.SharedPreferences;
 import android.text.TextUtils;
 
 import android.util.Base64;
@@ -23,8 +21,6 @@ import com.github.tvbox.osc.bean.AbsXml;
 import com.github.tvbox.osc.bean.Movie;
 import com.github.tvbox.osc.bean.MovieSort;
 import com.github.tvbox.osc.bean.SourceBean;
-import com.github.tvbox.osc.cache.VodRecord;
-import com.github.tvbox.osc.data.AppDataManager;
 import com.github.tvbox.osc.event.RefreshEvent;
 import com.github.tvbox.osc.player.thirdparty.RemoteTVBox;
 import com.github.tvbox.osc.util.DefaultConfig;
@@ -32,6 +28,8 @@ import com.github.tvbox.osc.util.FileUtils;
 import com.github.tvbox.osc.util.HawkConfig;
 import com.github.tvbox.osc.util.LOG;
 import com.github.tvbox.osc.util.MD5;
+import com.github.tvbox.osc.util.OkGoHelper;
+import com.github.tvbox.osc.util.SearchSession;
 import com.github.tvbox.osc.util.thunder.Thunder;
 import com.google.gson.Gson;
 import com.google.gson.JsonArray;
@@ -84,10 +82,9 @@ import okhttp3.Call;
  */
 public class SourceViewModel extends ViewModel {
     private static final String PUSH_AGENT = "push_agent";
-    private static final String PUSH_FALLBACK = "push_fallback";
-    private static final String PUSH_HEADERS_MARKER = "@Headers=";
+    private static final String PUSH_FALLBACK = ApiConfig.PUSH_FALLBACK_KEY;
+    public static final String PUSH_HEADERS_MARKER = "@Headers=";
 
-    public MutableLiveData<AbsSortXml> sortResult;
     public MutableLiveData<AbsXml> listResult;
     public MutableLiveData<AbsXml> searchResult;
     public MutableLiveData<AbsXml> quickSearchResult;
@@ -100,7 +97,6 @@ public class SourceViewModel extends ViewModel {
     private final AtomicInteger playRequestSeq = new AtomicInteger();
 
     public SourceViewModel() {
-        sortResult = new MutableLiveData<>();
         listResult = new MutableLiveData<>();
         searchResult = new MutableLiveData<>();
         quickSearchResult = new MutableLiveData<>();
@@ -113,32 +109,10 @@ public class SourceViewModel extends ViewModel {
 
     public static final ExecutorService spThreadPool = Executors.newSingleThreadExecutor();
     private static final ExecutorService httpPrepareThreadPool = Executors.newFixedThreadPool(3);
-
-    //homeContent缓存，最多存储5个sourceKey的AbsSortXml对象
-    private static final Map<String, AbsSortXml> sortCache = new LinkedHashMap<String, AbsSortXml>(5, 0.75f, true) {
-        @Override
-        protected boolean removeEldestEntry(Entry<String, AbsSortXml> eldest) {
-            return size() > 5;
-        }
-    };
-
-    private static void cacheSort(String sourceKey, AbsSortXml sortXml) {
-        attachSortSource(sourceKey, sortXml);
-        SourceBean sourceBean = ApiConfig.get().getSource(sourceKey);
-        if (Hawk.get(HawkConfig.HOME_REC, HawkConfig.DEFAULT_HOME_REC) == 1 && !hasHomeRecVideos(sortXml)) {
-            return;
-        }
-        if (!shouldBypassSortCache(sourceKey, sourceBean) && !hasActionSort(sortXml)) {
-            sortCache.put(sourceKey, sortXml);
-        }
-    }
-
-    public static void clearSortCache(String sourceKey) {
-        sortCache.remove(sourceKey);
-    }
+    private static final ExecutorService homeSpiderPool = new java.util.concurrent.ThreadPoolExecutor(
+            0, 2, 30, TimeUnit.SECONDS, new java.util.concurrent.SynchronousQueue<>());
 
     public static void clearRuntimeCache() {
-        sortCache.clear();
         extendCache.clear();
     }
 
@@ -149,123 +123,44 @@ public class SourceViewModel extends ViewModel {
         return sortXml;
     }
 
-    private void postSortResult(String sourceKey, AbsSortXml sortXml) {
+    private void postSortResult(MutableLiveData<AbsSortXml> sortResult, String sourceKey, AbsSortXml sortXml) {
         if (sortXml == null) {
             sortXml = new AbsSortXml();
         }
-        sortResult.postValue(attachSortSource(sourceKey, sortXml));
+        AbsSortXml update = attachSortSource(sourceKey, sortXml);
+        new Handler(Looper.getMainLooper()).post(() -> sortResult.setValue(update));
     }
 
-    private static boolean hasActionSort(AbsSortXml sortXml) {
-        if (sortXml == null) return false;
-        if (hasActionVideo(sortXml.videoList)) return true;
-        return sortXml.list != null && hasActionVideo(sortXml.list.videoList);
+    private void publishHomeRecommendations(MutableLiveData<AbsSortXml> result, String sourceKey,
+                                            List<Movie.Video> videos) {
+        if (videos == null || videos.isEmpty()) return;
+        AbsSortXml update = new AbsSortXml();
+        update.videoList = videos;
+        update.recommendationUpdate = true;
+        postSortResult(result, sourceKey, update);
     }
-
-    private static boolean hasHomeRecVideos(AbsSortXml sortXml) {
-        return sortXml != null && sortXml.videoList != null && !sortXml.videoList.isEmpty();
-    }
-
-    private static boolean hasActionVideo(List<Movie.Video> videos) {
-        if (videos == null) return false;
-        for (Movie.Video video : videos) {
-            if (video != null && video.action != null) return true;
-        }
-        return false;
-    }
-
-    private static boolean shouldBypassSortCache(String sourceKey, SourceBean sourceBean) {
-        return isFirstSource(sourceKey) && isDoubanSource(sourceBean);
-    }
-
-    private static boolean isFirstSource(String sourceKey) {
-        List<SourceBean> sources = ApiConfig.get().getSourceBeanList();
-        return !sources.isEmpty() && sources.get(0) != null && sourceKey.equals(sources.get(0).getKey());
-    }
-
-    private static boolean isDoubanSource(SourceBean sourceBean) {
-        if (sourceBean == null) return false;
-        return containsDouban(sourceBean.getKey())
-                || containsDouban(sourceBean.getName())
-                || containsDouban(sourceBean.getApi())
-                || containsDouban(sourceBean.getExt());
-    }
-
-    private static boolean containsDouban(String value) {
-        if (TextUtils.isEmpty(value)) return false;
-        String lower = value.toLowerCase();
-        return lower.contains("douban") || value.contains("\u8c46\u74e3");
-    }
-
-    private static void syncDoubanHistory(SourceBean sourceBean, String categoryId, int page) {
-        if (page != 1 || !"guess_you_like".equals(categoryId) || !isDoubanSource(sourceBean)) return;
-        try {
-            App app = App.getInstance();
-            SharedPreferences preferences = app.getSharedPreferences(app.getPackageName() + "_preferences", Context.MODE_PRIVATE);
-            String previous = preferences.getString("historyvodname", "");
-            List<String> names = new ArrayList<>();
-            // JAR 按每页一个历史片名生成推荐，第一页同步后保持分页顺序。
-            for (VodRecord record : AppDataManager.get().getVodRecordDao().getAll(Integer.MAX_VALUE)) {
-                if (names.size() >= 10) break;
-                if (TextUtils.isEmpty(record.dataJson)) continue;
-                try {
-                    String name = new JSONObject(record.dataJson).optString("name", "").trim();
-                    if (!TextUtils.isEmpty(name) && !names.contains(name)) names.add(name);
-                } catch (org.json.JSONException ignored) {
-                }
-            }
-            // 保留 JAR 自己记录的片名，本机没有播放记录时也可继续使用。
-            if (!TextUtils.isEmpty(previous)) {
-                try {
-                    JSONArray history = new JSONArray(previous);
-                    for (int i = 0; i < history.length() && names.size() < 10; i++) {
-                        String name = history.optString(i, "").trim();
-                        if (!TextUtils.isEmpty(name) && !names.contains(name)) names.add(name);
-                    }
-                } catch (org.json.JSONException ignored) {
-                }
-            }
-            if (!names.isEmpty()) {
-                String history = new JSONArray(names).toString();
-                if (!history.equals(previous)) preferences.edit().putString("historyvodname", history).apply();
-            }
-            LOG.i("echo-douban-history--count=" + names.size());
-        } catch (Exception e) {
-            LOG.e("echo-douban-history-error--" + e.getMessage());
-        }
-    }
-
 
     // homeContent
-    public void getSort(final String sourceKey) {
+    public void getSort(final String sourceKey, MutableLiveData<AbsSortXml> sortResult, Object requestTag) {
+        okhttp3.OkHttpClient homeClient = OkGoHelper.getDefaultClient().newBuilder()
+                .connectTimeout(3, TimeUnit.SECONDS)
+                .readTimeout(5, TimeUnit.SECONDS)
+                .callTimeout(8, TimeUnit.SECONDS)
+                .build();
         if (sourceKey == null) {
             sortResult.postValue(new AbsSortXml());
             return;
         }
 
-        // 优先检查缓存
         SourceBean sourceBean = ApiConfig.get().getSource(sourceKey);
         if (sourceBean == null) {
             LOG.i("echo--getSort-source-null--" + sourceKey);
-            postSortResult(sourceKey, null);
+            postSortResult(sortResult, sourceKey, null);
             return;
         }
         if(sourceBean.getName().length()<=3 && sourceBean.getName().endsWith("搜")){
-            postSortResult(sourceKey, null);
+            postSortResult(sortResult, sourceKey, null);
             return;
-        }
-
-        if (!shouldBypassSortCache(sourceKey, sourceBean)) {
-            AbsSortXml cached = sortCache.get(sourceKey);
-            if (cached != null) {
-                int homeRec = Hawk.get(HawkConfig.HOME_REC, HawkConfig.DEFAULT_HOME_REC);
-                boolean shouldUseCache = (homeRec != 1) || (cached.videoList != null && !cached.videoList.isEmpty());
-                if (shouldUseCache) {
-                    attachSortSource(sourceKey, cached);
-                    postSortResult(sourceKey, cached);
-                    return;
-                }
-            }
         }
 
         final int type = sourceBean.getType();
@@ -273,19 +168,19 @@ public class SourceViewModel extends ViewModel {
             Runnable waitResponse = new Runnable() {
                 @Override
                 public void run() {
-                    ExecutorService executor = Executors.newSingleThreadExecutor();
-                    Future<String> future = executor.submit(new Callable<String>() {
-                        @Override
-                        public String call() throws Exception {
+                    Future<String> future;
+                    try {
+                        future = homeSpiderPool.submit(() -> {
                             Spider sp = ApiConfig.get().getCSP(sourceBean);
-                            String json = sp.homeContent(true);
-//                            LOG.i("echo--getSort :" + json);
-                            return json;
-                        }
-                    });
+                            return sp.homeContent(true);
+                        });
+                    } catch (java.util.concurrent.RejectedExecutionException busy) {
+                        postSortResult(sortResult, sourceKey, null);
+                        return;
+                    }
                     String sortJson = null;
                     try {
-                        sortJson = future.get(30, TimeUnit.SECONDS);
+                        sortJson = future.get(8, TimeUnit.SECONDS);
                     } catch (TimeoutException e) {
                         LOG.i("echo--getSort-timeout--" + sourceBean.getKey());
                         e.printStackTrace();
@@ -302,29 +197,24 @@ public class SourceViewModel extends ViewModel {
                                 AbsXml absXml = json(null, sortJson, sourceBean.getKey());
                                 if (absXml != null && absXml.movie != null && absXml.movie.videoList != null && absXml.movie.videoList.size() > 0) {
                                     sortXml.videoList = absXml.movie.videoList;
-                                    postSortResult(sourceKey, sortXml);
-                                    cacheSort(sourceKey, sortXml);
+                                    postSortResult(sortResult, sourceKey, sortXml);
+
                                 } else {
-                                    getHomeRecList(sourceBean, null, new HomeRecCallback() {
+                                    postSortResult(sortResult, sourceKey, sortXml);
+                                    getHomeRecList(sourceBean, null, homeClient, requestTag, new HomeRecCallback() {
                                         @Override
                                         public void done(List<Movie.Video> videos) {
-                                            sortXml.videoList = videos;
-                                            postSortResult(sourceKey, sortXml);
-                                            cacheSort(sourceKey, sortXml);
+                                            publishHomeRecommendations(sortResult, sourceKey, videos);
+
                                         }
                                     });
                                 }
                             } else {
-                                postSortResult(sourceKey, sortXml);
-                                cacheSort(sourceKey, sortXml);
+                                postSortResult(sortResult, sourceKey, sortXml);
+
                             }
                         } else {
-                            postSortResult(sourceKey, null);
-                        }
-                        try {
-                            executor.shutdown();
-                        } catch (Throwable th) {
-                            th.printStackTrace();
+                            postSortResult(sortResult, sourceKey, null);
                         }
                     }
                 }
@@ -332,7 +222,8 @@ public class SourceViewModel extends ViewModel {
             httpPrepareThreadPool.execute(waitResponse);
         } else if (type == 0 || type == 1) {
             OkGo.<String>get(sourceBean.getApi())
-                    .tag(sourceBean.getKey() + "_sort")
+                    .tag(requestTag)
+                    .client(homeClient)
                     .execute(new AbsCallback<String>() {
                         @Override
                         public String convertResponse(okhttp3.Response response) throws Throwable {
@@ -359,25 +250,24 @@ public class SourceViewModel extends ViewModel {
                                 for (Movie.Video vod : sortXml.list.videoList) {
                                     ids.add(vod.id);
                                 }
-                                final AbsSortXml finalSortXml = sortXml;
-                                getHomeRecList(sourceBean, ids, new HomeRecCallback() {
+                                postSortResult(sortResult, sourceKey, sortXml);
+                                getHomeRecList(sourceBean, ids, homeClient, requestTag, new HomeRecCallback() {
                                     @Override
                                     public void done(List<Movie.Video> videos) {
-                                        finalSortXml.videoList = videos;
-                                        postSortResult(sourceKey, finalSortXml);
-                                        cacheSort(sourceKey, finalSortXml);
+                                        publishHomeRecommendations(sortResult, sourceKey, videos);
+
                                     }
                                 });
                             } else {
-                                postSortResult(sourceKey, sortXml);
-                                cacheSort(sourceKey, sortXml);
+                                postSortResult(sortResult, sourceKey, sortXml);
+
                             }
                         }
 
                         @Override
                         public void onError(Response<String> response) {
                             super.onError(response);
-                            postSortResult(sourceKey, null);
+                            postSortResult(sortResult, sourceKey, null);
                         }
                     });
         }else if (type == 4) {
@@ -385,7 +275,8 @@ public class SourceViewModel extends ViewModel {
             extend=getFixUrl(extend);
             if(URLEncoder.encode(extend).length()<1000){
                 GetRequest<String> request = OkGo.<String>get(sourceBean.getApi())
-                        .tag(sourceBean.getKey() + "_sort")
+                        .tag(requestTag)
+                    .client(homeClient)
                         .params("filter", "true");
                 // 当 extend 不为空且非空字符串时添加参数
                 if (extend != null && !extend.isEmpty()) {
@@ -411,31 +302,31 @@ public class SourceViewModel extends ViewModel {
                                         AbsXml absXml = json(null, sortJson, sourceBean.getKey());
                                         if (absXml != null && absXml.movie != null && absXml.movie.videoList != null && absXml.movie.videoList.size() > 0) {
                                             sortXml.videoList = absXml.movie.videoList;
-                                            postSortResult(sourceKey, sortXml);
-                                            cacheSort(sourceKey, sortXml);
+                                            postSortResult(sortResult, sourceKey, sortXml);
+
                                         } else {
-                                            getHomeRecList(sourceBean, null, new HomeRecCallback() {
+                                            postSortResult(sortResult, sourceKey, sortXml);
+                                            getHomeRecList(sourceBean, null, homeClient, requestTag, new HomeRecCallback() {
                                                 @Override
                                                 public void done(List<Movie.Video> videos) {
-                                                    sortXml.videoList = videos;
-                                                    postSortResult(sourceKey, sortXml);
-                                                    cacheSort(sourceKey, sortXml);
+                                                    publishHomeRecommendations(sortResult, sourceKey, videos);
+
                                                 }
                                             });
                                         }
                                     } else {
-                                        postSortResult(sourceKey, sortXml);
-                                        cacheSort(sourceKey, sortXml);
+                                        postSortResult(sortResult, sourceKey, sortXml);
+
                                     }
                                 } else {
-                                    postSortResult(sourceKey, null);
+                                    postSortResult(sortResult, sourceKey, null);
                                 }
                             }
 
                             @Override
                             public void onError(Response<String> response) {
                                 super.onError(response);
-                                postSortResult(sourceKey, null);
+                                postSortResult(sortResult, sourceKey, null);
                             }
                         });
             }else {
@@ -448,7 +339,7 @@ public class SourceViewModel extends ViewModel {
                     RemoteTVBox.post(sourceBean.getApi(), params, new okhttp3.Callback() {
                         @Override
                         public void onFailure(@NonNull Call call, IOException e) {
-                            postSortResult(sourceKey, null);
+                            postSortResult(sortResult, sourceKey, null);
                         }
 
                         @Override
@@ -461,21 +352,22 @@ public class SourceViewModel extends ViewModel {
                                 AbsXml absXml = json(null, sortJson, sourceBean.getKey());
                                 if (absXml != null && absXml.movie != null && absXml.movie.videoList != null && absXml.movie.videoList.size() > 0) {
                                     sortXml.videoList = absXml.movie.videoList;
-                                    postSortResult(sourceKey, sortXml);
-                                    cacheSort(sourceKey, sortXml);
+
                                 }
+
+                                postSortResult(sortResult, sourceKey, sortXml);
                             } else {
-                                postSortResult(sourceKey, sortXml);
-                                cacheSort(sourceKey, sortXml);
+                                postSortResult(sortResult, sourceKey, sortXml);
+
                             }
                         }
                     });
                 } catch (Exception ignored) {
-                    postSortResult(sourceKey, null);
+                    postSortResult(sortResult, sourceKey, null);
                 }
             }
         } else {
-            postSortResult(sourceKey, null);
+            postSortResult(sortResult, sourceKey, null);
         }
     }
     // categoryContent
@@ -496,7 +388,6 @@ public class SourceViewModel extends ViewModel {
                         @Override
                         public String call() throws Exception {
                             Spider sp = ApiConfig.get().getCSP(homeSourceBean);
-                            syncDoubanHistory(homeSourceBean, sortData.id, page);
                             return sp.categoryContent(sortData.id, page + "", true, sortData.filterSelect);
                         }
                     });
@@ -635,7 +526,6 @@ public class SourceViewModel extends ViewModel {
                         @Override
                         public String call() throws Exception {
                             Spider sp = ApiConfig.get().getCSP(sourceBean);
-                            syncDoubanHistory(sourceBean, id, 1);
                             return sp.categoryContent(id, "1", true, new HashMap<String, String>());
                         }
                     });
@@ -717,25 +607,26 @@ public class SourceViewModel extends ViewModel {
         void done(List<Movie.Video> videos);
     }
 //    homeVideoContent
-    void getHomeRecList(SourceBean sourceBean, ArrayList<String> ids, HomeRecCallback callback) {
+    void getHomeRecList(SourceBean sourceBean, ArrayList<String> ids, okhttp3.OkHttpClient homeClient,
+                        Object requestTag, HomeRecCallback callback) {
         int type = sourceBean.getType();
         if (type == 3) {
             Runnable waitResponse = new Runnable() {
                 @Override
                 public void run() {
-                    ExecutorService executor = Executors.newSingleThreadExecutor();
-                    Future<String> future = executor.submit(new Callable<String>() {
-                        @Override
-                        public String call() throws Exception {
+                    Future<String> future;
+                    try {
+                        future = homeSpiderPool.submit(() -> {
                             Spider sp = ApiConfig.get().getCSP(sourceBean);
-                            String json = sp.homeVideoContent();
-//                            LOG.i("echo--getHomeRecList :" + json);
-                            return json;
-                        }
-                    });
+                            return sp.homeVideoContent();
+                        });
+                    } catch (java.util.concurrent.RejectedExecutionException busy) {
+                        callback.done(null);
+                        return;
+                    }
                     String sortJson = null;
                     try {
-                        sortJson = future.get(20, TimeUnit.SECONDS);
+                        sortJson = future.get(8, TimeUnit.SECONDS);
                     } catch (TimeoutException e) {
                         e.printStackTrace();
                         future.cancel(true);
@@ -752,18 +643,14 @@ public class SourceViewModel extends ViewModel {
                         } else {
                             callback.done(null);
                         }
-                        try {
-                            executor.shutdown();
-                        } catch (Throwable th) {
-                            th.printStackTrace();
-                        }
                     }
                 }
             };
             spThreadPool.execute(waitResponse);
         } else if (type == 0 || type == 1) {
             OkGo.<String>get(sourceBean.getApi())
-                    .tag("detail")
+                    .tag(requestTag)
+                    .client(homeClient)
                     .params("ac", sourceBean.getType() == 0 ? "videolist" : "detail")
                     .params("ids", TextUtils.join(",", ids))
                     .execute(new AbsCallback<String>() {
@@ -807,6 +694,18 @@ public class SourceViewModel extends ViewModel {
     // detailContent
     public void getDetail(String sourceKey, String urlid) {
         getDetail(sourceKey, urlid, false);
+    }
+
+    private static final class DetailNetwork {
+        private static final okhttp3.OkHttpClient CLIENT = OkGoHelper.getDefaultClient().newBuilder()
+                .dispatcher(new okhttp3.Dispatcher())
+                .build();
+    }
+
+    private final Object detailRequestTag = new Object();
+
+    public void cancelDetailRequest() {
+        OkGo.cancelTag(DetailNetwork.CLIENT, detailRequestTag);
     }
 
     public void getDetail(String sourceKey, String urlid, boolean fallback) {
@@ -875,7 +774,8 @@ public class SourceViewModel extends ViewModel {
             extend=fallback ? getFixUrl(extend, 6) : getFixUrl(extend);
 
             GetRequest<String> request = OkGo.<String>get(sourceBean.getApi())
-                    .tag("detail")
+                    .client(DetailNetwork.CLIENT)
+                    .tag(detailRequestTag)
                     .params("ac", type == 0 ? "videolist" : "detail")
                     .params("ids", id);
             // 当 extend 不为空且非空字符串时添加参数
@@ -952,11 +852,18 @@ public class SourceViewModel extends ViewModel {
         getSearch(sourceKey, wd, searchToken, searchResult, "search");
     }
 
+    public void getSearch(String sourceKey, String wd, String searchToken, SearchSession.Request request) {
+        getSearch(sourceKey, wd, searchToken, searchResult, request);
+    }
+
     public void getDetailFallbackSearch(String sourceKey, String wd, String searchToken) {
         getSearch(sourceKey, wd, searchToken, detailFallbackSearchResult, "detail_fallback_search");
     }
 
-    private void getSearch(String sourceKey, String wd, String searchToken, MutableLiveData<AbsXml> result, String requestTag) {
+    private void getSearch(String sourceKey, String wd, String searchToken, MutableLiveData<AbsXml> result, Object requestTag) {
+        SearchSession.Request managed = requestTag instanceof SearchSession.Request
+                ? (SearchSession.Request) requestTag : null;
+        if (managed != null && managed.isStopped()) return;
         SourceBean sourceBean = ApiConfig.get().getSource(sourceKey);
         if (sourceBean == null) {
             postEmptySearchResult(result, sourceKey, searchToken);
@@ -966,6 +873,7 @@ public class SourceViewModel extends ViewModel {
         if (type == 3) {
             try {
                 Spider sp = ApiConfig.get().getCSP(sourceBean);
+                if (managed != null && managed.isStopped()) return;
                 String search = sp.searchContent(wd, false);
 //                LOG.i("echo--searchContent--result:" + search);
                 if(!TextUtils.isEmpty(search)){
@@ -978,11 +886,11 @@ public class SourceViewModel extends ViewModel {
                 json(result, "", sourceBean.getKey(), searchToken);
             }
         } else if (type == 0 || type == 1) {
-            OkGo.<String>get(sourceBean.getApi())
+            GetRequest<String> request = OkGo.<String>get(sourceBean.getApi())
                     .params("wd", wd)
                     .params(type == 1 ? "ac" : null, type == 1 ? "detail" : null)
-                    .tag(requestTag)
-                    .execute(new AbsCallback<String>() {
+                    .tag(requestTag);
+            enqueueSearch(request, managed, new AbsCallback<String>() {
                         @Override
                         public String convertResponse(okhttp3.Response response) throws Throwable {
                             if (response.body() != null) {
@@ -1014,6 +922,7 @@ public class SourceViewModel extends ViewModel {
             httpPrepareThreadPool.execute(new Runnable() {
                 @Override
                 public void run() {
+            if (managed != null && managed.isStopped()) return;
             String extend=sourceBean.getExt();
             extend=getFixUrlDirect(extend);
             String queryWd = searchWd;
@@ -1032,7 +941,7 @@ public class SourceViewModel extends ViewModel {
             if (extend != null && !extend.isEmpty()) {
                 request.params("extend", extend);
             }
-            request.execute(new AbsCallback<String>() {
+            enqueueSearch(request, managed, new AbsCallback<String>() {
                     @Override
                     public String convertResponse(okhttp3.Response response) throws Throwable {
                         if (response.body() != null) {
@@ -1064,6 +973,15 @@ public class SourceViewModel extends ViewModel {
         }
     }
     // searchContent
+    private void enqueueSearch(GetRequest<String> request, SearchSession.Request managed,
+                               AbsCallback<String> callback) {
+        if (managed != null) {
+            managed.enqueue(() -> request.execute(callback));
+        } else {
+            request.execute(callback);
+        }
+    }
+
     public void getQuickSearch(String sourceKey, String wd) {
         getQuickSearch(sourceKey, wd, "");
     }
@@ -1390,7 +1308,9 @@ public class SourceViewModel extends ViewModel {
         movie.videoList = new ArrayList<>();
         Movie.Video video = new Movie.Video();
         video.id = url;
-        video.name = url;
+        // The title is persisted and used in the cache list. Keep request headers out of it.
+        video.name = isCastPushUrl(url) ? android.net.Uri.parse(parsePushUrl(url).url)
+                .buildUpon().clearQuery().fragment(null).build().toString() : url;
         video.type = "推送";
         video.sourceKey = sourceKey;
         video.urlBean = new Movie.Video.UrlBean();
@@ -1455,7 +1375,8 @@ public class SourceViewModel extends ViewModel {
         if (start < 0) return false;
         int valueStart = start + marker.length();
         int end = pushUrl.url.indexOf('@', valueStart);
-        if (end < 0) return false;
+        boolean hasTerminator = end >= 0;
+        if (!hasTerminator) end = pushUrl.url.length();
         try {
             String text = URLDecoder.decode(pushUrl.url.substring(valueStart, end), "UTF-8");
             JSONObject json = new JSONObject(text);
@@ -1465,7 +1386,8 @@ public class SourceViewModel extends ViewModel {
                 String value = json.optString(key, "");
                 if (!TextUtils.isEmpty(key)) pushUrl.headers.put(key, value);
             }
-            pushUrl.url = pushUrl.url.substring(0, start) + pushUrl.url.substring(end + 1);
+            pushUrl.url = pushUrl.url.substring(0, start)
+                    + (hasTerminator ? pushUrl.url.substring(end + 1) : "");
             return true;
         } catch (Throwable ignored) {
             return false;

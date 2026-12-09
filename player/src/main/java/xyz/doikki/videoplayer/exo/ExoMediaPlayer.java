@@ -108,7 +108,10 @@ public class ExoMediaPlayer extends AbstractPlayer implements Player.Listener {
         currentPlayPath = path;
         currentHeaders = copyHeaders(headers);
         mRetriedAsHls = false;
-        mMediaSource = mMediaSourceHelper.getMediaSource(path, copyHeaders(currentHeaders));
+        // ★ WP1：打开 isCache 闸门。原实现走两参重载（默认 false），
+        // 导致 SimpleCache / CacheDataSource 整段代码在运行时不可达。
+        mMediaSource = mMediaSourceHelper.getMediaSource(
+                path, copyHeaders(currentHeaders), mMediaSourceHelper.isCacheEnabled());
     }
 
     @Override
@@ -272,6 +275,13 @@ public class ExoMediaPlayer extends AbstractPlayer implements Player.Listener {
     @Override
     public long getTcpSpeed() {
         return PlayerUtils.getNetSpeed(mAppContext);
+    }
+
+    @Override
+    public void onRenderedFirstFrame() {
+        if (mPlayerEventListener != null) {
+            mPlayerEventListener.onInfo(MEDIA_INFO_VIDEO_FIRST_FRAME, 0);
+        }
     }
 
     @Override

@@ -531,8 +531,20 @@ public class VideoView<P extends AbstractPlayer> extends FrameLayout
     /**
      * 调整播放进度
      */
+    private long playbackSeekRevision;
+    private boolean videoFirstFrame;
+
+    public long getPlaybackSeekRevision() {
+        return playbackSeekRevision;
+    }
+
+    public boolean hasVideoFirstFrame() {
+        return videoFirstFrame;
+    }
+
     @Override
     public void seekTo(long pos) {
+        playbackSeekRevision++;
         if (isInPlaybackState()) {
             mMediaPlayer.seekTo(pos);
         }
@@ -552,6 +564,14 @@ public class VideoView<P extends AbstractPlayer> extends FrameLayout
     @Override
     public int getBufferedPercentage() {
         return mMediaPlayer != null ? mMediaPlayer.getBufferedPercentage() : 0;
+    }
+
+    public long getBufferedDurationMs() {
+        return mMediaPlayer == null ? -1 : mMediaPlayer.getBufferedDurationMs();
+    }
+
+    public long getWaitThresholdMs(boolean rebuffer) {
+        return mMediaPlayer == null ? -1 : mMediaPlayer.getWaitThresholdMs(rebuffer);
     }
 
     /**
@@ -595,6 +615,9 @@ public class VideoView<P extends AbstractPlayer> extends FrameLayout
     @Override
     public void onInfo(int what, int extra) {
         switch (what) {
+            case AbstractPlayer.MEDIA_INFO_VIDEO_FIRST_FRAME:
+                videoFirstFrame = true;
+                break;
             case AbstractPlayer.MEDIA_INFO_BUFFERING_START:
                 setPlayState(STATE_BUFFERING);
                 break;
@@ -678,6 +701,7 @@ public class VideoView<P extends AbstractPlayer> extends FrameLayout
      * 设置视频地址
      */
     public void setUrl(String url) {
+        videoFirstFrame = false;
         setUrl(url, null);
     }
 
@@ -688,6 +712,7 @@ public class VideoView<P extends AbstractPlayer> extends FrameLayout
      * @param headers 请求头
      */
     public void setUrl(String url, Map<String, String> headers) {
+        videoFirstFrame = false;
         mAssetFileDescriptor = null;
         mUrl = url;
         mHeaders = headers;

@@ -1,0 +1,24 @@
+# 每个已交付的应用升级占一行，编号按交付顺序追加。
+# 首次 TV_CBox 交付基线为 1.0.0，versionCode 6。
+subscription-scan-resume
+rename-app-cbox
+lab-site-playback-evidence
+lab-recent-stability
+lab-subscription-origins
+lab-themed-dialog-help
+fix-cross-title-media-cache
+lab-inline-error-and-restore
+lab-persistent-origins
+lab-markdown-subscription-column
+lab-cross-root-checkpoints
+restore-builtin-addresses-and-icon
+detail-action-horizontal-scroll
+task-playback-status
+push-header-detail-crash
+cache-progress-playback-only
+offline-play-retry-and-size
+foreground-home-search-all
+search-cancellable-loader-wait
+lan-phone-remote
+release-1.1.0
+unified-phone-push

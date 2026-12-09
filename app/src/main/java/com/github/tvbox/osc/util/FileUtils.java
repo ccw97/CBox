@@ -135,6 +135,15 @@ public class FileUtils {
         return App.getInstance().getFilesDir().getAbsolutePath();
     }
 
+    /**
+     * ★ WP2：播放缓存独立目录，放在 filesDir 而不是 cacheDir。
+     * 原 {@code <cacheDir>/ijkcaches/} 会被「清空缓存」的 {@code cleanDirectory(cacheDir)}
+     * 顺手删掉，是 parse_cache_map 跨会话索引失效的第二个入口。
+     */
+    public static String getMediaCachePath() {
+        return getFilePath() + "/media_cache/ijk/";
+    }
+
     public static void cleanDirectory(File dir) {
         if (!dir.exists()) return;
         File[] files = dir.listFiles();

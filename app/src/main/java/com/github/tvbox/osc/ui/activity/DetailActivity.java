@@ -10,6 +10,7 @@ import android.graphics.PointF;
 import android.graphics.Rect;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.text.Html;
 import android.text.TextUtils;
 import android.util.DisplayMetrics;
@@ -41,9 +42,13 @@ import com.github.tvbox.osc.bean.Movie;
 import com.github.tvbox.osc.bean.SourceBean;
 import com.github.tvbox.osc.bean.VodInfo;
 import com.github.tvbox.osc.cache.RoomDataManger;
+import com.github.tvbox.osc.download.DownloadManager;
 import com.github.tvbox.osc.event.RefreshEvent;
+import com.github.tvbox.osc.finder.DetailFallbackPolicy;
 import com.github.tvbox.osc.ui.adapter.SeriesAdapter;
 import com.github.tvbox.osc.ui.adapter.SeriesFlagAdapter;
+import com.github.tvbox.osc.ui.dialog.CacheAddedDialog;
+import com.github.tvbox.osc.ui.dialog.CacheDialog;
 import com.github.tvbox.osc.ui.dialog.DescDialog;
 import com.github.tvbox.osc.ui.dialog.QuickSearchDialog;
 import com.github.tvbox.osc.ui.fragment.PlayFragment;
@@ -70,6 +75,7 @@ import org.json.JSONObject;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -120,6 +126,9 @@ public class DetailActivity extends BaseActivity {
     private TextView tvQuickSearch;
     private TextView tvChangeSource;
     private TextView tvCollect;
+    private TextView tvCache;
+    /** 虚拟解析缓存用的播放结果观察者（同一时刻只保留一个，避免叠加与旧值回放）。 */
+    private Observer<JSONObject> cacheParseObserver;
     private TvRecyclerView mGridViewFlag;
     private TvRecyclerView mGridViewQuality;
     private TvRecyclerView mGridView;
@@ -136,7 +145,6 @@ public class DetailActivity extends BaseActivity {
     public String vodId;
     public String sourceKey;
     public String firstsourceKey;
-    private boolean fromCollect;
     boolean seriesSelect = false;
     private View seriesFlagFocus = null;
     private boolean isReverse;
@@ -200,6 +208,7 @@ public class DetailActivity extends BaseActivity {
         tvDesc = findViewById(R.id.tvDesc);
         tvSeriesSort = findViewById(R.id.mSeriesSortTv);
         tvCollect = findViewById(R.id.tvCollect);
+        tvCache = findViewById(R.id.tvCache);
         tvQuickSearch = findViewById(R.id.tvQuickSearch);
         tvChangeSource = findViewById(R.id.tvChangeSource);
         mEmptyPlayList = findViewById(R.id.mEmptyPlaylist);
@@ -352,6 +361,13 @@ public class DetailActivity extends BaseActivity {
             public void onClick(View v) {
                 FastClickCheckUtil.check(v);
                 startDetailFallbackFromMenu();
+            }
+        });
+        tvCache.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                FastClickCheckUtil.check(v);
+                onCacheClicked();
             }
         });
         tvCollect.setOnClickListener(new View.OnClickListener() {
@@ -634,6 +650,114 @@ public class DetailActivity extends BaseActivity {
 
     private List<Runnable> pauseRunnable = null;
 
+    /**
+     * 详情页「缓存」按钮：弹出选集 + 画质 + 线路对话框。
+     */
+    private void onCacheClicked() {
+        if (vodInfo == null || vodInfo.seriesMap == null || vodInfo.seriesMap.isEmpty()) {
+            Toast.makeText(this, "暂无可用剧集", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            String picUrl = vodInfo != null ? vodInfo.pic : null;
+            new CacheDialog(this, vodInfo, sourceKey, picUrl, (url, taskName, pic, bwPref, flag) -> {
+                if (url == null || url.isEmpty()) {
+                    Toast.makeText(DetailActivity.this, "该集无播放地址", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                String lower = url.toLowerCase();
+                boolean http = url.startsWith("http://") || url.startsWith("https://");
+                // 直链媒体地址: 直接入队下载(带缩略图与画质偏好)
+                if (http && !url.contains(SourceViewModel.PUSH_HEADERS_MARKER)
+                        && (lower.contains(".mp4") || lower.contains(".mkv") || lower.contains(".avi")
+                        || lower.contains(".flv") || lower.contains(".ts") || lower.contains(".mov")
+                        || lower.contains(".webm") || lower.contains(".m3u8"))) {
+                    if (DownloadManager.getInstance().addTask(DetailActivity.this, taskName, url, null, false, pic,
+                            bwPref, sourceKey + "/" + vodInfo.id + "/" + flag)) {
+                        Toast.makeText(DetailActivity.this, "已加入缓存: " + taskName, Toast.LENGTH_SHORT).show();
+                    }
+                    return;
+                }
+                // 协议地址/解析接口: 虚拟后台播放解析后再下载(不渲染画面)
+                startVirtualParseDownload(url, taskName, pic, bwPref, flag);
+            }).show();
+        } catch (Throwable th) {
+            th.printStackTrace();
+            LOG.i("缓存:弹窗打开失败 " + th.getMessage());
+            Toast.makeText(DetailActivity.this, "缓存弹窗打开失败: " + th.getMessage(), Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    /**
+     * 虚拟后台播放缓存: 对协议地址/解析接口, 后台静默执行播放解析(不渲染画面)
+     * 拿到真实直链与鉴权参数后入队下载, 等效于"虚拟播放"。
+     */
+    private void startVirtualParseDownload(String rawUrl, String taskName, String pic, long bwPref, String flag) {
+        Toast.makeText(this, "正在后台解析缓存地址...", Toast.LENGTH_SHORT).show();
+        final String fPic = pic;
+        try {
+            SourceViewModel svm = new ViewModelProvider(this).get(SourceViewModel.class);
+            // 同一个 LiveData 上重复 observe 会叠加观察者, 而且新观察者会立刻收到
+            // 上一次的旧值(把上一集当成这次的解析结果)。所以先摘掉旧的再挂新的。
+            if (cacheParseObserver != null) {
+                svm.playResult.removeObserver(cacheParseObserver);
+                cacheParseObserver = null;
+            }
+            String origin = sourceKey + "/" + vodInfo.id + "/" + flag;
+            String proKey = origin + "/download/" + java.util.UUID.randomUUID();
+            cacheParseObserver = new Observer<JSONObject>() {
+                @Override
+                public void onChanged(JSONObject info) {
+                    if (info == null) {
+                        Toast.makeText(DetailActivity.this, "解析失败, 暂无法缓存", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    if (!rawUrl.equals(info.optString("key")) || !proKey.equals(info.optString("proKey"))) return;
+                    svm.playResult.removeObserver(this);
+                    cacheParseObserver = null;
+                    try {
+                        String url = info.optString("url", "");
+                        if (url.isEmpty()) {
+                            Toast.makeText(DetailActivity.this, "解析失败, 暂无法缓存", Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        HashMap<String, String> headers = null;
+                        if (info.has("header")) {
+                            try {
+                                JSONObject hds = new JSONObject(info.getString("header"));
+                                Iterator<String> keys = hds.keys();
+                                while (keys.hasNext()) {
+                                    String key = keys.next();
+                                    if (headers == null) headers = new HashMap<>();
+                                    headers.put(key, hds.getString(key));
+                                }
+                            } catch (Throwable th) {
+                            }
+                        }
+                        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                            Toast.makeText(DetailActivity.this, "解析结果为协议地址, 暂不支持缓存", Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        boolean added = DownloadManager.getInstance().addTask(DetailActivity.this, taskName, url, headers, false, fPic, bwPref, origin);
+                        if (added) {
+                            CacheAddedDialog dialog = new CacheAddedDialog(DetailActivity.this, "已添加缓存列表", () -> jumpActivity(CacheActivity.class));
+                            dialog.show();
+                        }
+                    } catch (Throwable th) {
+                        th.printStackTrace();
+                        Toast.makeText(DetailActivity.this, "解析失败, 暂无法缓存", Toast.LENGTH_SHORT).show();
+                    }
+                }
+            };
+            svm.playResult.observe(this, cacheParseObserver);
+            String subtKey = sourceKey + "-" + vodInfo.id + "-" + vodInfo.playFlag + "-" + vodInfo.playIndex + "-subt";
+            svm.getPlay(sourceKey, flag, proKey, rawUrl, subtKey);
+        } catch (Throwable th) {
+            th.printStackTrace();
+            Toast.makeText(DetailActivity.this, "解析失败, 暂无法缓存", Toast.LENGTH_SHORT).show();
+        }
+    }
+
     private void jumpToPlay() {
         if (vodInfo != null && vodInfo.seriesMap.get(vodInfo.playFlag).size() > 0) {
             preFlag = vodInfo.playFlag;
@@ -859,10 +983,11 @@ public class DetailActivity extends BaseActivity {
                 }
                 if (absXml != null && !TextUtils.isEmpty(absXml.sourceKey)
                         && !TextUtils.equals(absXml.sourceKey, sourceKey)
-                        && !("push_fallback".equals(absXml.sourceKey) && "push_agent".equals(sourceKey))) {
+                        && !(ApiConfig.PUSH_FALLBACK_KEY.equals(absXml.sourceKey) && "push_agent".equals(sourceKey))) {
                     return;
                 }
-                if (absXml != null && absXml.movie != null && absXml.movie.videoList != null && absXml.movie.videoList.size() > 0) {
+                if (absXml != null && absXml.movie != null && absXml.movie.videoList != null
+                        && !absXml.movie.videoList.isEmpty() && absXml.movie.videoList.get(0) != null) {
                     boolean fallbackResult = detailFallbackLoadingCandidate;
                     if (detailFallbackLoadingCandidate) {
                         detailFallbackLoadingCandidate = false;
@@ -874,12 +999,6 @@ public class DetailActivity extends BaseActivity {
                         Toast.makeText(DetailActivity.this, "站点切换至" + fallbackName, Toast.LENGTH_SHORT).show();
                     }
                     showSuccess();
-                    if(!TextUtils.isEmpty(absXml.msg) && !absXml.msg.equals("数据列表")){
-                        resetDetailFallback();
-                        Toast.makeText(DetailActivity.this, absXml.msg, Toast.LENGTH_SHORT).show();
-                        showEmpty();
-                        return;
-                    }
                     mVideo = absXml.movie.videoList.get(0);
                     mVideo.id = vodId;
                     if (TextUtils.isEmpty(mVideo.name))mVideo.name = vod_name;
@@ -894,16 +1013,19 @@ public class DetailActivity extends BaseActivity {
                     sourceKey = mVideo.sourceKey;
 
                     tvName.setText(mVideo.name);
-                    SourceBean displaySource = ApiConfig.get().getSource(firstsourceKey);
+                    SourceBean resolvedSource = ApiConfig.get().getSource(sourceKey);
+                    SourceBean displaySource = ApiConfig.PUSH_FALLBACK_KEY.equals(sourceKey)
+                            ? resolvedSource : ApiConfig.get().getSource(firstsourceKey);
                     if (displaySource == null) {
-                        displaySource = ApiConfig.get().getSource(sourceKey);
+                        displaySource = resolvedSource;
                     }
                     setTextShow(tvSite, "来源：", displaySource == null ? "" : displaySource.getName());
                     setTextShow(tvYear, "年份：", mVideo.year == 0 ? "" : String.valueOf(mVideo.year));
                     setTextShow(tvArea, "地区：", mVideo.area);
                     setTextShow(tvLang, "语言：", mVideo.lang);
-                    if (!firstsourceKey.equals(sourceKey)) {
-                    	setTextShow(tvType, "类型：", "[" + ApiConfig.get().getSource(sourceKey).getName() + "] 解析");
+                    if (resolvedSource != null && !ApiConfig.PUSH_FALLBACK_KEY.equals(sourceKey)
+                            && !TextUtils.equals(firstsourceKey, sourceKey)) {
+                        setTextShow(tvType, "类型：", "[" + resolvedSource.getName() + "] 解析");
                     } else {
                     	setTextShow(tvType, "类型：", mVideo.type);
                     }
@@ -1013,12 +1135,18 @@ public class DetailActivity extends BaseActivity {
             Bundle bundle = intent.getExtras();
             vod_name=bundle.getString("title", "");
             vod_picture=bundle.getString("picture", "");
-            fromCollect = bundle.getBoolean("collect", false);
             Object fallbackCandidates = bundle.getSerializable(EXTRA_DETAIL_FALLBACK_CANDIDATES);
             if (fallbackCandidates instanceof ArrayList) {
                 cacheDetailFallbackCandidates(vod_name, (ArrayList<Movie.Video>) fallbackCandidates);
             }
-            loadDetail(bundle.getString("id", null), bundle.getString("sourceKey", ""));
+            String id = bundle.getString("id", null);
+            String key = bundle.getString("sourceKey", "");
+            if (ApiConfig.get().getSourceBeanList().isEmpty()) {
+                showLoading();
+                restoreCurrentConfig(() -> loadDetail(id, key), this::showDetailEmpty);
+            } else {
+                loadDetail(id, key);
+            }
         }
     }
 
@@ -1054,14 +1182,8 @@ public class DetailActivity extends BaseActivity {
     }
 
     private void handleEmptyDetail(AbsXml data) {
-        boolean shouldFinish = data != null && !TextUtils.isEmpty(data.msg);
-        if (shouldFinish || fromCollect) {
-            resetDetailFallback();
-            if (shouldFinish) {
-                Toast.makeText(this, data.msg, Toast.LENGTH_SHORT).show();
-            }
-            finish();
-            return;
+        if (data != null && !TextUtils.isEmpty(data.msg) && !"数据列表".equals(data.msg)) {
+            Toast.makeText(this, data.msg, Toast.LENGTH_SHORT).show();
         }
         handleNoPlayableDetail();
     }
@@ -1121,7 +1243,7 @@ public class DetailActivity extends BaseActivity {
             return;
         }
 
-        for (SourceBean bean : ApiConfig.get().getSourceBeanList()) {
+        for (SourceBean bean : ApiConfig.get().getDedupedSourceBeanList()) {
             if (bean.isSearchable() && bean.isChangeable() && !TextUtils.equals(bean.getKey(), detailFallbackExcludedSourceKey) && !isDetailFallbackSourceUsed(bean.getKey())) {
                 detailFallbackSourceOrder.add(bean.getKey());
             }
@@ -1143,6 +1265,7 @@ public class DetailActivity extends BaseActivity {
         detailFallbackBatchIndex = 0;
         detailFallbackNextSourceIndex = 0;
         detailFallbackToken = "detail_fallback_" + (++detailFallbackRequestIndex);
+        detailFallbackStartMs = SystemClock.elapsedRealtime();
         detailFallbackTriedKeys.add(getDetailFallbackKey(sourceKey, vodId));
         LOG.i("echo-detail fallback search: " + detailFallbackTitle + ", sources=" + detailFallbackSourceOrder.size());
         scheduleDetailFallbackSearch();
@@ -1279,10 +1402,12 @@ public class DetailActivity extends BaseActivity {
                 }
             });
         }
-        if (!detailFallbackSearchTimeoutScheduled) {
-            detailFallbackSearchTimeoutScheduled = true;
-            llLayout.postDelayed(detailFallbackTimeout, DETAIL_FALLBACK_SEARCH_TIMEOUT_MS);
-        }
+        // ★ 真机 BUG 修复：原为「全局只 post 一次，8 秒到点即终止全部搜索」，
+        // 首批 20 源超时就放弃剩余 176 源。改为每批独立计时：开新批前先撤掉旧超时，
+        // 再为当前批挂一个 DETAIL_FALLBACK_SEARCH_TIMEOUT_MS，超时只结束本批。
+        llLayout.removeCallbacks(detailFallbackTimeout);
+        detailFallbackSearchTimeoutScheduled = true;
+        llLayout.postDelayed(detailFallbackTimeout, DETAIL_FALLBACK_SEARCH_TIMEOUT_MS);
     }
 
     private void finishDetailFallbackSearchOnTimeout() {
@@ -1290,11 +1415,28 @@ public class DetailActivity extends BaseActivity {
             return;
         }
         detailFallbackSearchTimeoutScheduled = false;
-        LOG.i("echo-detail fallback search timeout: " + detailFallbackBatchToken);
-        // Keep the current 20 searches alive so late results can be used by the next fallback source.
+        LOG.i("echo-detail fallback search timeout: " + detailFallbackBatchToken
+                + ", nextIndex=" + detailFallbackNextSourceIndex + "/" + detailFallbackSourceOrder.size());
+        // ★ 真机 BUG 修复：原行为是「一次全局 8 秒到点 → nextIndex 跳到 size → 放弃剩余源」，
+        // 导致首批 20 源无结果时剩余 176 源根本没搜就判空（嫁金钗必现）。
+        // 改为「本批超时只结束本批」：清掉本批 pending、撤掉在途请求，交由策略决定是否续扫。
+        // 迟到结果因 batchToken 不匹配会被 onDetailFallbackSearchResult 丢弃，不会串入新批。
+        detailFallbackPendingSources.clear();
+        OkGo.getInstance().cancelTag(DETAIL_FALLBACK_SEARCH_TAG);
+        stopDetailFallbackSearchExecutor();
+
+        long elapsed = SystemClock.elapsedRealtime() - detailFallbackStartMs;
+        boolean goOn = DetailFallbackPolicy.shouldContinue(
+                detailFallbackNextSourceIndex, detailFallbackSourceOrder.size(),
+                elapsed, !detailFallbackCandidates.isEmpty());
+        if (goOn) {
+            LOG.i("echo-detail fallback continue next batch, elapsed=" + elapsed + "ms");
+            scheduleDetailFallbackSearch();
+            return;
+        }
+        // 收尾：扫完 / 超总预算 / 已有候选
         detailFallbackSearching = false;
         detailFallbackSearchTimedOut = true;
-        detailFallbackNextSourceIndex = detailFallbackSourceOrder.size();
         if (!detailFallbackLoadingCandidate) {
             LOG.i("echo-detail fallback candidates: " + detailFallbackCandidates.size());
             if (!detailFallbackCandidates.isEmpty()) {
@@ -1367,7 +1509,7 @@ public class DetailActivity extends BaseActivity {
         LOG.i("echo-detail fallback detail timeout: " + sourceKey);
         detailFallbackLoadingCandidate = false;
         detailFallbackDetailTimedOut = true;
-        OkGo.getInstance().cancelTag("detail");
+        sourceViewModel.cancelDetailRequest();
         loadNextDetailFallbackSource();
     }
 
@@ -1563,7 +1705,6 @@ public class DetailActivity extends BaseActivity {
 
     private String searchTitle = "";
     private boolean hadQuickStart = false;
-    private String quickSearchVodKey = "";
     private final List<Movie.Video> quickSearchData = new ArrayList<>();
     private final List<String> quickSearchWord = new ArrayList<>();
     private ExecutorService searchExecutorService = null;
@@ -1588,6 +1729,8 @@ public class DetailActivity extends BaseActivity {
     private int detailFallbackRequestIndex;
     private int detailFallbackBatchIndex;
     private int detailFallbackNextSourceIndex;
+    /** 回退搜索总起始时间，供 DetailFallbackPolicy 判断总预算是否耗尽。 */
+    private long detailFallbackStartMs;
     private String detailFallbackToken = "";
     private String detailFallbackBatchToken = "";
     private String detailFallbackTitle = "";
@@ -1614,17 +1757,44 @@ public class DetailActivity extends BaseActivity {
 
     private void startQuickSearch() {
         initCheckedSourcesForSearch();
-        String currentVodKey = sourceKey + ":" + vodId;
-        if (hadQuickStart && TextUtils.equals(quickSearchVodKey, currentVodKey))
+        if (hadQuickStart)
             return;
         hadQuickStart = true;
-        quickSearchVodKey = currentVodKey;
-        pauseRunnable = null;
         OkGo.getInstance().cancelTag("quick_search");
         quickSearchWord.clear();
         searchTitle = mVideo.name;
         quickSearchData.clear();
         quickSearchWord.addAll(SearchHelper.splitWords(searchTitle));
+        // 分词
+//        OkGo.<String>get("http://api.pullword.com/get.php?source=" + URLEncoder.encode(searchTitle) + "&param1=0&param2=0&json=1")
+//                .tag("fenci")
+//                .execute(new AbsCallback<String>() {
+//                    @Override
+//                    public String convertResponse(okhttp3.Response response) throws Throwable {
+//                        if (response.body() != null) {
+//                            return response.body().string();
+//                        } else {
+//                            throw new IllegalStateException("网络请求错误");
+//                        }
+//                    }
+//
+//                    @Override
+//                    public void onSuccess(Response<String> response) {
+//                        String json = response.body();
+//                        try {
+//                            for (JsonElement je : new Gson().fromJson(json, JsonArray.class)) {
+//                                quickSearchWord.add(je.getAsJsonObject().get("t").getAsString());
+//                            }
+//                        } catch (Throwable th) {
+//                            th.printStackTrace();
+//                        }
+//                        List<String> words = new ArrayList<>(new HashSet<>(quickSearchWord));
+//                        EventBus.getDefault().post(new RefreshEvent(RefreshEvent.TYPE_QUICK_SEARCH_WORD, words));
+//                    }
+//
+//                    @Override
+//                    public void onError(Response<String> response) {super.onError(response);}
+//                });
 
         searchResult();
     }
@@ -1640,7 +1810,7 @@ public class DetailActivity extends BaseActivity {
         }
         searchExecutorService = Executors.newFixedThreadPool(5);
         List<SourceBean> searchRequestList = new ArrayList<>();
-        searchRequestList.addAll(ApiConfig.get().getSourceBeanList());
+        searchRequestList.addAll(ApiConfig.get().getDedupedSourceBeanList());
         SourceBean home = ApiConfig.get().getHomeSourceBean();
         searchRequestList.remove(home);
         searchRequestList.add(0, home);
@@ -1868,6 +2038,15 @@ public class DetailActivity extends BaseActivity {
     @Override
     protected void onDestroy() {
         resetDetailFallback();
+        // 摘掉虚拟解析缓存的观察者, 避免 Activity 销毁后仍被回调
+        try {
+            if (cacheParseObserver != null) {
+                new ViewModelProvider(this).get(SourceViewModel.class)
+                        .playResult.removeObserver(cacheParseObserver);
+                cacheParseObserver = null;
+            }
+        } catch (Throwable ignored) {
+        }
         super.onDestroy();
         try {
             if (searchExecutorService != null) {
@@ -1878,7 +2057,7 @@ public class DetailActivity extends BaseActivity {
             th.printStackTrace();
         }
         OkGo.getInstance().cancelTag("fenci");
-        OkGo.getInstance().cancelTag("detail");
+        if (sourceViewModel != null) sourceViewModel.cancelDetailRequest();
         OkGo.getInstance().cancelTag("quick_search");
         releasePlayFragment();
         EventBus.getDefault().unregister(this);
@@ -1921,6 +2100,10 @@ public class DetailActivity extends BaseActivity {
             }
         }
         super.onBackPressed();
+    }
+
+    public boolean handleRemotePlayback(KeyEvent event) {
+        return fullWindows && playFragment != null && playFragment.dispatchKeyEvent(event);
     }
 
     @Override

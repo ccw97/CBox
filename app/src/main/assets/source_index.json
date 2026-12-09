@@ -1,0 +1,91 @@
+{
+  "version": 2,
+  "updated": "2026-11-22",
+  "note": "内置 10 条点播兜底种子：离线 / 本地配置为空 / 首次打开 App 时优先验证，让自动获取在在线通道不通时也能产出配置。另从 bdnb.cn 索引站、GitHub、GitLab、Gitee 在线发现。只有验证通过的源才写入配置。直播 m3u 由源实验室单独采集，不放入本索引（三层校验不解析 m3u，放进来只会拖慢首启）。用户可在索引站管理页编辑。",
+  "local": [],
+  "sources": [
+    { "name": "内置种子 dianshi", "url": "https://raw.githubusercontent.com/qist/tvbox/master/dianshi.json" },
+    { "name": "肥猫", "url": "http://xn--z7x900a.net/" },
+    { "name": "内置种子 jsm", "url": "https://raw.githubusercontent.com/qist/tvbox/master/jsm.json" },
+    { "name": "内置种子 js", "url": "https://raw.githubusercontent.com/qist/tvbox/master/js.json" },
+    { "name": "内置种子 0825", "url": "https://raw.githubusercontent.com/qist/tvbox/master/0825.json" },
+    { "name": "内置种子 367", "url": "https://raw.githubusercontent.com/qist/tvbox/master/367.json" },
+    { "name": "内置种子 0821", "url": "https://raw.githubusercontent.com/qist/tvbox/master/0821.json" },
+    { "name": "内置种子 fty", "url": "https://raw.githubusercontent.com/qist/tvbox/master/fty.json" },
+    { "name": "内置种子 tools/dianshi", "url": "https://raw.githubusercontent.com/qist/tvbox/master/tools/dianshi.json" },
+    { "name": "内置种子 tv_config", "url": "https://raw.githubusercontent.com/qist/tvbox/master/cat/tjs/tv_config.json" }
+  ],
+  "github": {
+    "enabled": true,
+    "repos": [
+      "qist/tvbox@master",
+      "gaotianliuyun/gao@master"
+    ],
+    "queries": [
+      "tvbox config in:name,description",
+      "tvbox 接口 in:name,description",
+      "tvbox json in:name,description",
+      "catvod config in:name,description"
+    ],
+    "maxRepos": 8,
+    "maxFilesPerRepo": 8,
+    "guessFilenames": [
+      "jsm.json",
+      "0821.json",
+      "0825.json",
+      "0827.json",
+      "dianshi.json",
+      "config.json",
+      "api.json",
+      "tvbox.json",
+      "single.json",
+      "main.json",
+      "tvbox_config.json",
+      "json/config.json",
+      "json/jsm.json",
+      "color.json"
+    ],
+    "readmeCandidates": ["README.md", "readme.md", "README.txt"]
+  },
+  "indexSites": [
+    {
+      "enabled": true,
+      "name": "bdnb.cn",
+      "baseUrl": "https://bdnb.cn",
+      "queries": [
+        "tvbox config in:name,description",
+        "tvbox 接口 in:name,description",
+        "tvbox json in:name,description",
+        "影视仓"
+      ],
+      "maxRepos": 8,
+      "perPage": 12,
+      "timeoutSeconds": 10,
+      "sort": "updated",
+      "order": "desc"
+    }
+  ],
+  "gitlab": {
+    "enabled": true,
+    "repos": ["noimank/tvbox@main"],
+    "queries": ["tvbox", "tvbox config"],
+    "maxRepos": 3,
+    "maxFilesPerRepo": 5,
+    "guessFilenames": ["tvboxmuti.json", "tvbox.json", "config.json", "api.json", "jsm.json"],
+    "readmeCandidates": ["README.md", "readme.md", "README.txt"]
+  },
+  "gitee": {
+    "enabled": true,
+    "repos": ["gaoops404/tvbox-config@main"],
+    "queries": ["tvbox", "tvbox config", "电视盒子"],
+    "maxRepos": 3,
+    "maxFilesPerRepo": 5,
+    "guessFilenames": ["tvbox.json", "config.json", "api.json", "jsm.json", "single.json"],
+    "readmeCandidates": ["README.md", "readme.md", "README.txt"]
+  },
+  "probe": {
+    "maxSitesPerConfig": 3,
+    "budgetMs": 25000,
+    "requestTimeoutSeconds": 8
+  }
+}

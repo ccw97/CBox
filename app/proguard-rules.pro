@@ -171,6 +171,10 @@
 -keepclassmembers class com.github.tvbox.osc.bean.AbsSortJson$* {
   <fields>;
 }
+# Gson 按字段名反序列化应用内更新的 update.json（release 混淆曾重命名字段导致解析失败）。
+-keep class com.github.tvbox.osc.update.UpdateInfo {
+  <fields>;
+}
 -keep,allowobfuscation,allowoptimization class * extends com.google.gson.reflect.TypeToken
 #xstream
 -keep class com.thoughtworks.xstream.converters.extended.SubjectConverter { *; }
@@ -248,3 +252,57 @@
 #-dontwarn com.undcover.freedom.pyramid.**
 #-keep public class com.chaquo.python.** { *; }
 #-dontwarn com.chaquo.python.**
+
+# ---- Sprint 1~3 新增模块: 持久化模型的混淆规则 ----
+# 下列类通过 Gson(SourceIndex / Finding) 或 Java 序列化(Hawk: CacheTask / ConfigBean)
+# 持久化, 类名与字段名会作为 JSON key 或写进对象流。默认 minify 会重命名它们, 导致:
+  #   1) release 包读 assets/source_index.json 时字段全部落空 —— Github.queries / IndexSite 变空,
+#      自动找源静默失效(parse() 用 fillDefaults() 兜底, 不抛异常, 日志还显示"已加载");
+#   2) 跨版本升级时旧缓存 / 多配置反序列化失败(隐式 serialVersionUID 随类名与字段签名变化)。
+# debug 包 minifyEnabled false, 故只在 release 暴露; 已用 java32Release 的 mapping.txt 核实。
+
+# 内置源索引与找源结果: Gson 模型, 字段名即 JSON key
+-keep class com.github.tvbox.osc.finder.SourceIndex { *; }
+-keep class com.github.tvbox.osc.finder.SourceIndex$* { *; }
+-keep class com.github.tvbox.osc.finder.Finding { *; }
+
+# Hawk 持久化的 Serializable 模型: 类名与字段名必须跨版本稳定
+-keep class com.github.tvbox.osc.bean.CacheTask { *; }
+-keep class com.github.tvbox.osc.bean.ConfigBean { *; }
+
+# ---- M1-A 新增: 集成 tvbox-dl 判据的算法层模型 ----
+# 与上面同一条教训(§13.8): 这些类在 M2 会进入 report.json / 源缓存 / 直播记录,
+# Gson 以字段名作 JSON key, 混淆后会在 release 包静默读空。先在此统一 keep。
+-keep class com.github.tvbox.osc.finder.QualityScorer$QualityReport { *; }
+-keep class com.github.tvbox.osc.finder.FlavorSupport$Result { *; }
+-keep class com.github.tvbox.osc.finder.AssetRules$HostCheck { *; }
+-keep class com.github.tvbox.osc.finder.AssetRules$Md5Ref { *; }
+-keep class com.github.tvbox.osc.finder.LivePlaylistParser$LiveChannel { *; }
+-keep class com.github.tvbox.osc.finder.LivePlaylistParser$ParseResult { *; }
+-keep class com.github.tvbox.osc.finder.LiveProbeStats$ProbeItem { *; }
+-keep class com.github.tvbox.osc.finder.LiveProbeStats$Summary { *; }
+-keep class com.github.tvbox.osc.finder.RankKeys$LiveKey { *; }
+
+# ---- M2 新增: 扫描报告的 Gson 模型 ----
+# ScanReport 由 DeepScanManager.loadLastReport() 用 Gson.fromJson 还原,
+# 字段即 JSON key。混淆后字段名变成 a/b/c, 历史报告会静默读成空值 —— 与 §13.8 同一病。
+# 用 $* 覆盖 VodRecord / LiveRecord 两个内部记录类, 新增子模型时无需再补规则。
+-keep class com.github.tvbox.osc.finder.ScanReport { *; }
+-keep class com.github.tvbox.osc.finder.ScanReport$* { *; }
+# 参数与结果行虽然不直接序列化, 但字段被 UI 按名字引用, 一并锁住避免 release 空显示
+-keep class com.github.tvbox.osc.finder.ScanOptions { *; }
+-keep class com.github.tvbox.osc.finder.ScanResultRow { *; }
+-keep class com.github.tvbox.osc.finder.ScanPipeline$Outcome { *; }
+-keep class com.github.tvbox.osc.finder.LocalSourceMerger$Result { *; }
+
+# ---- WP3 新增: 线路探测的 Gson 模型(probe_report.json) ----
+# 字段即 JSON key, 混淆后 release 包会静默读空 —— 与 §13.8 同一病。
+-keep class com.github.tvbox.osc.finder.ProbeResult { *; }
+
+# ---- S2/S3 新增: 播放期实测与反馈的 Gson 模型(独立 JSON 产物) ----
+-keep class com.github.tvbox.osc.finder.PlaybackQuality { *; }
+-keep class com.github.tvbox.osc.finder.QualityFeedback$Entry { *; }
+-keep class com.github.tvbox.osc.bean.AbsSortXml { *; }
+-keep class com.github.tvbox.osc.bean.MovieSort { *; }
+-keep class com.github.tvbox.osc.bean.MovieSort$* { *; }
+-keep class com.github.tvbox.osc.bean.Movie$* { *; }

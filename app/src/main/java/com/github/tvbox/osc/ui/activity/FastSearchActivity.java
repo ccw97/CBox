@@ -2,9 +2,7 @@ package com.github.tvbox.osc.ui.activity;
 
 import android.content.Intent;
 import android.graphics.Typeface;
-import android.os.Build;
 import android.os.Bundle;
-import android.os.Looper;
 import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.TextUtils;
@@ -15,11 +13,11 @@ import android.view.View;
 import android.view.animation.BounceInterpolator;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.lifecycle.ViewModelProvider;
 
 import com.chad.library.adapter.base.BaseQuickAdapter;
-import com.github.catvod.crawler.JsLoader;
 import com.github.tvbox.osc.R;
 import com.github.tvbox.osc.api.ApiConfig;
 import com.github.tvbox.osc.base.BaseActivity;
@@ -34,6 +32,7 @@ import com.github.tvbox.osc.ui.adapter.SearchWordAdapter;
 import com.github.tvbox.osc.util.FastClickCheckUtil;
 import com.github.tvbox.osc.util.HistoryHelper;
 import com.github.tvbox.osc.util.SearchHelper;
+import com.github.tvbox.osc.util.SearchSession;
 import com.github.tvbox.osc.viewmodel.SourceViewModel;
 import com.lzy.okgo.OkGo;
 import com.owen.tvrecyclerview.widget.TvRecyclerView;
@@ -45,20 +44,13 @@ import org.greenrobot.eventbus.Subscribe;
 import org.greenrobot.eventbus.ThreadMode;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.SynchronousQueue;
-import java.util.concurrent.ThreadPoolExecutor;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * @author pj567
@@ -67,10 +59,6 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public class FastSearchActivity extends BaseActivity {
     private static final int SEARCH_THREAD_COUNT = 6;
-    private static final int SEARCH_MAX_THREAD_COUNT = Build.VERSION.SDK_INT >= 35 ? 24 : Build.VERSION.SDK_INT >= 30 ? 18 : 12;
-    private static final int SEARCH_PUMP_SECONDS = 2;
-    private static final int SEARCH_NEXT_BATCH_SECONDS = 3;
-    private static final int SEARCH_SITE_TIMEOUT_SECONDS = 15;
     private static final long POSTER_FOCUS_ANIM_DURATION = 300L;
     private static final float POSTER_FOCUS_SCALE = 1.05f;
     private static final String SEARCH_ALL_NAME = "\u5168\u90e8";
@@ -91,6 +79,8 @@ public class FastSearchActivity extends BaseActivity {
     private boolean isFilterMode = false;
     private String searchFilterKey = "";    // 过滤的key
     private HashMap<String, ArrayList<Movie.Video>> resultVods; // 搜索结果
+    private final List<Movie.Video> highMatchVods = new ArrayList<>();
+    private boolean showHighMatchResults = false;
     private final List<String> quickSearchWord = new ArrayList<>();
     private final Set<String> wordListNames = new HashSet<>();
     private int wordListVersion = 0;
@@ -114,8 +104,8 @@ public class FastSearchActivity extends BaseActivity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (searchPaused) {
-            resumePausedSearches();
+        if (searchSession.isPaused()) {
+            searchSession.resume();
         }
     }
 
@@ -280,7 +270,8 @@ public class FastSearchActivity extends BaseActivity {
     }
 
     private void openSearchVideo(Movie.Video video, boolean filterMode) {
-        pauseSearchTasks();
+        searchSession.pause();
+        updateSearchStatus();
         if (TextUtils.equals("folder", video.tag)) {
             folderHistory.add(new ArrayList<>(filterMode ? searchAdapterFilter.getData() : searchAdapter.getData()));
             folderHistoryFilter.add(filterMode);
@@ -328,6 +319,7 @@ public class FastSearchActivity extends BaseActivity {
                 mGridView.setVisibility(View.VISIBLE);
                 searchAdapter.setNewData(previous);
             }
+            if (folderHistory.isEmpty()) searchSession.resume();
             return;
         }
         super.onBackPressed();
@@ -499,7 +491,6 @@ public class FastSearchActivity extends BaseActivity {
         Intent intent = getIntent();
         if (intent != null && intent.hasExtra("title")) {
             String title = intent.getStringExtra("title");
-            showLoading();
             search(title);
         }
     }
@@ -508,7 +499,6 @@ public class FastSearchActivity extends BaseActivity {
     public void server(ServerEvent event) {
         if (event.type == ServerEvent.SERVER_SEARCH) {
             String title = (String) event.obj;
-            showLoading();
             search(title);
         }
     }
@@ -527,7 +517,6 @@ public class FastSearchActivity extends BaseActivity {
                 searchWordAdapter.setNewData(data);
             }
         }
-        updateSearchStatus();
     }
 
     private void initCheckedSourcesForSearch() {
@@ -535,7 +524,7 @@ public class FastSearchActivity extends BaseActivity {
     }
 
     private void search(String title) {
-        cancel();
+        searchSession.clear();
         showLoading();
         this.searchTitle = title;
         fenci();
@@ -547,12 +536,12 @@ public class FastSearchActivity extends BaseActivity {
         selectedWordName = "";
         filterResult(SEARCH_ALL_NAME);
         resultVods.clear();
+        highMatchVods.clear();
+        showHighMatchResults = false;
         searchFilterKey = "";
         isFilterMode = false;
         spNames.clear();
-        totalSearchCount.set(0);
-        timedOutSearchCount.set(0);
-        updateSearchStatus();
+        setSearchStatusText("正在搜索", "正在准备搜索源");
 
         //写入历史记录
         HistoryHelper.setSearchHistory(title);
@@ -560,19 +549,7 @@ public class FastSearchActivity extends BaseActivity {
         searchResult();
     }
 
-    private ExecutorService searchExecutorService = null;
-    private ScheduledExecutorService searchTimeoutExecutor = null;
-    private final AtomicInteger allRunCount = new AtomicInteger(0);
-    private final Set<String> pendingSearchKeys = Collections.synchronizedSet(new HashSet<String>());
-    private final List<SearchTask> waitingSearchTasks = Collections.synchronizedList(new ArrayList<SearchTask>());
-    private final Set<String> startedSearchKeys = Collections.synchronizedSet(new HashSet<String>());
-    private final Set<String> releasedSearchKeys = Collections.synchronizedSet(new HashSet<String>());
-    private int startedSearchCountOffset = 0;
-    private final AtomicInteger searchTokenSeq = new AtomicInteger(0);
-    private final AtomicInteger totalSearchCount = new AtomicInteger(0);
-    private final AtomicInteger timedOutSearchCount = new AtomicInteger(0);
-    private String currentSearchToken = "";
-    private boolean searchPaused = false;
+    private final SearchSession searchSession = new SearchSession(this::onSearchChanged);
     private final List<Movie.Video> detailFallbackSearchResults = new ArrayList<>();
     private boolean folderFilterMode;
     private final List<List<Movie.Video>> folderHistory = new ArrayList<>();
@@ -580,77 +557,58 @@ public class FastSearchActivity extends BaseActivity {
     private final List<String> folderHistorySiteKeys = new ArrayList<>();
     private boolean folderLoading;
 
+    private int searchGeneration;
+
     private void searchResult() {
-        try {
-            if (searchExecutorService != null) {
-                searchExecutorService.shutdownNow();
-                searchExecutorService = null;
-                JsLoader.stopAll();
-            }
-            if (searchTimeoutExecutor != null) {
-                searchTimeoutExecutor.shutdownNow();
-                searchTimeoutExecutor = null;
-            }
-        } catch (Throwable th) {
-            th.printStackTrace();
-        } finally {
-            searchAdapter.setNewData(new ArrayList<>());
-            searchAdapterFilter.setNewData(new ArrayList<>());
-            allRunCount.set(0);
-            pendingSearchKeys.clear();
-            waitingSearchTasks.clear();
-            startedSearchKeys.clear();
-            releasedSearchKeys.clear();
-            startedSearchCountOffset = 0;
-            currentSearchToken = String.valueOf(searchTokenSeq.incrementAndGet());
-            searchPaused = false;
-            totalSearchCount.set(0);
-            timedOutSearchCount.set(0);
-            detailFallbackSearchResults.clear();
-            folderHistory.clear();
-            folderHistoryFilter.clear();
-            folderHistorySiteKeys.clear();
-            updateSearchStatus();
+        int generation = ++searchGeneration;
+        if (ApiConfig.get().getSourceBeanList().isEmpty()) {
+            restoreCurrentConfig(() -> {
+                if (generation == searchGeneration) startSearchWithConfig();
+            }, () -> {
+                if (generation != searchGeneration) return;
+                showEmpty();
+                Toast.makeText(this, "当前配置加载失败，请返回检查配置", Toast.LENGTH_SHORT).show();
+                setSearchStatusText("配置加载失败", "结果 0");
+            });
+            return;
         }
+        startSearchWithConfig();
+    }
+
+    private void startSearchWithConfig() {
+        initCheckedSourcesForSearch();
+        detailFallbackSearchResults.clear();
+        folderHistory.clear();
+        folderHistoryFilter.clear();
+        folderHistorySiteKeys.clear();
         List<SourceBean> searchRequestList = new ArrayList<>();
-        searchRequestList.addAll(ApiConfig.get().getSourceBeanList());
+        searchRequestList.addAll(ApiConfig.get().getDedupedSourceBeanList());
         SourceBean home = ApiConfig.get().getHomeSourceBean();
         searchRequestList.remove(home);
         searchRequestList.add(0, home);
 
 
-        ArrayList<SearchTask> searchTasks = new ArrayList<>();
+        Map<String, Boolean> sources = new LinkedHashMap<>();
         ArrayList<String> hots = new ArrayList<>();
         hots.add(SEARCH_ALL_NAME);
-
         setWordListData(hots);
         for (SourceBean bean : searchRequestList) {
-            if (!bean.isSearchable()) {
+            String key = bean.getKey();
+            if (TextUtils.isEmpty(key) || !bean.isSearchable()
+                    || (mCheckSources != null && !mCheckSources.containsKey(key))) {
                 continue;
             }
-            if (mCheckSources != null && !mCheckSources.containsKey(bean.getKey())) {
-                continue;
-            }
-            searchTasks.add(new SearchTask(bean.getKey(), searchTitle, currentSearchToken));
-            this.spNames.put(bean.getName(), bean.getKey());
+            sources.put(key, bean.getType() == 3);
+            spNames.put(bean.getName(), key);
         }
-
-        if (searchTasks.size() <= 0) {
+        if (sources.isEmpty()) {
             showEmpty();
-            setSearchStatusText("\u65e0\u641c\u7d22\u6e90", "\u7ed3\u679c 0");
+            setSearchStatusText("无搜索源", "结果 0");
             return;
         }
-        for (SearchTask task : searchTasks) {
-            pendingSearchKeys.add(task.sourceKey);
-        }
-        allRunCount.set(searchTasks.size());
-        totalSearchCount.set(searchTasks.size());
-        updateSearchStatus();
-        searchExecutorService = createSearchExecutor();
-        searchTimeoutExecutor = Executors.newSingleThreadScheduledExecutor();
-        waitingSearchTasks.addAll(searchTasks);
-        startNextSearchBatch(currentSearchToken);
-        startSearchPump(currentSearchToken);
+        String title = searchTitle;
+        searchSession.start(sources, (key, token, request) ->
+                sourceViewModel.getSearch(key, title, token, request));
         updateSearchStatus();
     }
 
@@ -672,6 +630,34 @@ public class FastSearchActivity extends BaseActivity {
         }
     }
 
+    private boolean matchSearchResult(String name, String searchTitle) {
+        if (TextUtils.isEmpty(name) || TextUtils.isEmpty(searchTitle)) return false;
+        searchTitle = searchTitle.trim();
+        String[] arr = searchTitle.split("\\s+");
+        int matchNum = 0;
+        for(String one : arr) {
+            if (name.contains(one)) matchNum++;
+        }
+        return matchNum == arr.length;
+    }
+
+    private boolean isExactSearchResult(Movie.Video video) {
+        return video != null && !TextUtils.isEmpty(video.name) && !TextUtils.isEmpty(searchTitle)
+                && TextUtils.equals(video.name.trim(), searchTitle.trim());
+    }
+
+    private boolean isHighMatchSearchResult(Movie.Video video) {
+        return video != null && !TextUtils.isEmpty(video.name) && !TextUtils.isEmpty(searchTitle)
+                && video.name.replaceAll("\\s+", "").startsWith(searchTitle.replaceAll("\\s+", ""));
+    }
+
+    private boolean shouldShowHighMatchResults() {
+        if (showHighMatchResults || searchAdapter.getData().size() > 0) return false;
+        int total = searchSession.total();
+        int threshold = Math.min(SEARCH_THREAD_COUNT, total);
+        return threshold > 0 && searchSession.finished() >= threshold;
+    }
+
     private void addMainSearchResults(List<Movie.Video> data) {
         if (data == null || data.isEmpty()) return;
         if (searchAdapter.getData().size() > 0) {
@@ -684,32 +670,44 @@ public class FastSearchActivity extends BaseActivity {
     }
 
     private void searchData(AbsXml absXml) {
-        if (!isCurrentSearchResult(absXml)) {
+        if (absXml == null || !searchSession.accept(absXml.sourceKey, absXml.searchToken)) {
             return;
         }
-        String sourceKey = absXml == null ? "" : absXml.sourceKey;
-        if (!markSearchFinished(sourceKey, absXml.searchToken)) {
-            return;
-        }
-        releaseSearchSlotAndStartNext(sourceKey, absXml.searchToken);
         String lastSourceKey = "";
+        List<Movie.Video> exactData = new ArrayList<>();
+        List<Movie.Video> highData = new ArrayList<>();
 
         if (absXml != null && absXml.movie != null && absXml.movie.videoList != null && absXml.movie.videoList.size() > 0) {
-            List<Movie.Video> data = SearchHelper.sortSearchResults(absXml.movie.videoList, searchTitle);
-            for (Movie.Video video : data) {
+            for (Movie.Video video : absXml.movie.videoList) {
+                if (!matchSearchResult(video.name, searchTitle)) continue;
                 detailFallbackSearchResults.add(video);
                 if (!resultVods.containsKey(video.sourceKey)) {
                     resultVods.put(video.sourceKey, new ArrayList<Movie.Video>());
                 }
                 resultVods.get(video.sourceKey).add(video);
+                if (isHighMatchSearchResult(video)) {
+                    highMatchVods.add(video);
+                    highData.add(video);
+                }
+                if (isExactSearchResult(video)) {
+                    exactData.add(video);
+                }
                 if (!TextUtils.equals(video.sourceKey, lastSourceKey)) {
                     lastSourceKey = this.addWordAdapterIfNeed(video.sourceKey);
                 }
             }
-            addMainSearchResults(data);
         }
 
-        finishSearchIfDone();
+        if (showHighMatchResults) {
+            addMainSearchResults(highData);
+        } else if (!exactData.isEmpty()) {
+            addMainSearchResults(exactData);
+        } else if (shouldShowHighMatchResults()) {
+            showHighMatchResults = true;
+            addMainSearchResults(new ArrayList<>(highMatchVods));
+        }
+
+        onSearchChanged();
     }
 
     private void putDetailFallbackCandidates(Bundle bundle, Movie.Video selectedVideo) {
@@ -737,242 +735,19 @@ public class FastSearchActivity extends BaseActivity {
         }
     }
 
-    private void scheduleSearchAdvance(final String sourceKey, final String searchToken) {
-        if (searchTimeoutExecutor == null) return;
-        searchTimeoutExecutor.schedule(new Runnable() {
-            @Override
-            public void run() {
-                if (!isCurrentSearchToken(searchToken)) return;
-                if (isSearchPending(sourceKey, searchToken) && releaseSearchSlot(sourceKey, searchToken)) {
-                    startNextSearchTask(searchToken);
-                }
-            }
-        }, SEARCH_NEXT_BATCH_SECONDS, TimeUnit.SECONDS);
-    }
-
-    private void startSearchPump(final String searchToken) {
-        if (searchTimeoutExecutor == null) return;
-        searchTimeoutExecutor.scheduleWithFixedDelay(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    if (!isCurrentSearchToken(searchToken) || allRunCount.get() <= 0) return;
-                    if (getWaitingSearchCount() > 0) {
-                        startNextSearchBatch(searchToken);
-                        updateSearchStatusOnUiThread();
-                    }
-                } catch (Throwable th) {
-                    th.printStackTrace();
-                }
-            }
-        }, SEARCH_PUMP_SECONDS, SEARCH_PUMP_SECONDS, TimeUnit.SECONDS);
-    }
-
-    private void updateSearchStatusOnUiThread() {
-        runOnUiThread(new Runnable() {
-            @Override
-            public void run() {
-                updateSearchStatus();
-            }
-        });
-    }
-
-    private void scheduleSearchTimeout(final String sourceKey, final String searchToken) {
-        if (searchTimeoutExecutor == null) return;
-        searchTimeoutExecutor.schedule(new Runnable() {
-            @Override
-            public void run() {
-                if (!isCurrentSearchToken(searchToken)) return;
-                if (markSearchFinished(sourceKey, searchToken)) {
-                    timedOutSearchCount.incrementAndGet();
-                    releaseSearchSlotAndStartNext(sourceKey, searchToken);
-                    runOnUiThread(new Runnable() {
-                        @Override
-                        public void run() {
-                            updateSearchStatus();
-                            finishSearchIfDone();
-                        }
-                    });
-                }
-            }
-        }, SEARCH_SITE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-    }
-
-    private boolean submitSearchTask(SearchTask task) {
-        if (!isSearchPending(task.sourceKey, task.searchToken)) return false;
-        if (searchExecutorService == null || searchExecutorService.isShutdown()) return false;
-        try {
-            searchExecutorService.execute(task);
-        } catch (RejectedExecutionException e) {
-            return false;
-        }
-        scheduleSearchAdvance(task.sourceKey, task.searchToken);
-        scheduleSearchTimeout(task.sourceKey, task.searchToken);
-        updateSearchStatusOnUiThread();
-        return true;
-    }
-
-    private ExecutorService createSearchExecutor() {
-        return new ThreadPoolExecutor(0, SEARCH_MAX_THREAD_COUNT, 30L, TimeUnit.SECONDS, new SynchronousQueue<Runnable>());
-    }
-
-    private void startNextSearchBatch(String searchToken) {
-        for (int i = 0; i < SEARCH_THREAD_COUNT; i++) {
-            if (!startNextSearchTask(searchToken)) {
-                return;
-            }
-        }
-    }
-
-    private boolean startNextSearchTask(String searchToken) {
-        if (!isCurrentSearchToken(searchToken)) return false;
-        SearchTask task = takeNextSearchTask(searchToken);
-        if (task == null) {
-            return false;
-        }
-        if (!submitSearchTask(task)) {
-            startedSearchKeys.remove(task.sourceKey);
-            synchronized (waitingSearchTasks) {
-                waitingSearchTasks.add(0, task);
-            }
-            return false;
-        }
-        return true;
-    }
-
-    private SearchTask takeNextSearchTask(String searchToken) {
-        synchronized (waitingSearchTasks) {
-            while (!waitingSearchTasks.isEmpty()) {
-                SearchTask task = waitingSearchTasks.remove(0);
-                if (!isSearchPending(task.sourceKey, searchToken) || !startedSearchKeys.add(task.sourceKey)) {
-                    continue;
-                }
-                return task;
-            }
-        }
-        return null;
-    }
-
-    private void resumePausedSearches() {
-        if (!searchPaused) {
-            return;
-        }
-        searchPaused = false;
-        List<String> sourceKeys = getPendingSearchKeys();
-        if (sourceKeys.isEmpty()) {
-            finishSearchIfDone();
-            return;
-        }
-        currentSearchToken = String.valueOf(searchTokenSeq.incrementAndGet());
-        waitingSearchTasks.clear();
-        startedSearchCountOffset = Math.max(0, totalSearchCount.get() - allRunCount.get());
-        startedSearchKeys.clear();
-        releasedSearchKeys.clear();
-        for (String sourceKey : sourceKeys) {
-            waitingSearchTasks.add(new SearchTask(sourceKey, searchTitle, currentSearchToken));
-        }
-        if (searchExecutorService == null || searchExecutorService.isShutdown()) {
-            searchExecutorService = createSearchExecutor();
-        }
-        if (searchTimeoutExecutor == null || searchTimeoutExecutor.isShutdown()) {
-            searchTimeoutExecutor = Executors.newSingleThreadScheduledExecutor();
-        }
-        startNextSearchBatch(currentSearchToken);
-        startSearchPump(currentSearchToken);
+    private void onSearchChanged() {
+        finishSearchIfDone();
         updateSearchStatus();
-    }
-
-    private void pauseSearchTasks() {
-        try {
-            if (searchExecutorService != null) {
-                searchExecutorService.shutdownNow();
-                searchExecutorService = null;
-                JsLoader.stopAll();
-            }
-            if (searchTimeoutExecutor != null) {
-                searchTimeoutExecutor.shutdownNow();
-                searchTimeoutExecutor = null;
-            }
-            searchPaused = allRunCount.get() > 0;
-            if (searchPaused) {
-                cancel();
-                currentSearchToken = "";
-            }
-            updateSearchStatus();
-        } catch (Throwable th) {
-            th.printStackTrace();
-        }
-    }
-
-    private boolean isCurrentSearchResult(AbsXml absXml) {
-        return absXml != null && isCurrentSearchToken(absXml.searchToken);
-    }
-
-    private boolean isCurrentSearchToken(String searchToken) {
-        return !TextUtils.isEmpty(searchToken) && searchToken.equals(currentSearchToken);
-    }
-
-    private boolean markSearchFinished(String sourceKey, String searchToken) {
-        if (!isCurrentSearchToken(searchToken)) return false;
-        synchronized (pendingSearchKeys) {
-            if (TextUtils.isEmpty(sourceKey)) {
-                return false;
-            }
-            if (!pendingSearchKeys.remove(sourceKey)) {
-                return false;
-            }
-            allRunCount.set(pendingSearchKeys.size());
-            return true;
-        }
-    }
-
-    private boolean releaseSearchSlot(String sourceKey, String searchToken) {
-        if (!isCurrentSearchToken(searchToken) || TextUtils.isEmpty(sourceKey)) return false;
-        return releasedSearchKeys.add(sourceKey);
-    }
-
-    private void releaseSearchSlotAndStartNext(String sourceKey, String searchToken) {
-        if (releaseSearchSlot(sourceKey, searchToken)) {
-            startNextSearchTask(searchToken);
-        }
-    }
-
-    private boolean isSearchPending(String sourceKey, String searchToken) {
-        if (!isCurrentSearchToken(searchToken) || TextUtils.isEmpty(sourceKey)) return false;
-        synchronized (pendingSearchKeys) {
-            return pendingSearchKeys.contains(sourceKey);
-        }
-    }
-
-    private List<String> getPendingSearchKeys() {
-        synchronized (pendingSearchKeys) {
-            return new ArrayList<>(pendingSearchKeys);
-        }
-    }
-
-    private int getWaitingSearchCount() {
-        synchronized (waitingSearchTasks) {
-            return waitingSearchTasks.size();
-        }
     }
 
     private void finishSearchIfDone() {
-        if (allRunCount.get() > 0) return;
-        searchPaused = false;
-        updateSearchStatus();
-        if (searchAdapter.getData().size() == 0 && resultVods.isEmpty()) {
+        if (searchSession.pending() != 0 || !searchAdapter.getData().isEmpty()) return;
+        if (!highMatchVods.isEmpty() && !showHighMatchResults) {
+            showHighMatchResults = true;
+            addMainSearchResults(new ArrayList<>(highMatchVods));
+        }
+        if (searchAdapter.getData().isEmpty() && resultVods.isEmpty()) {
             showEmpty();
-        }
-        cancel();
-        if (searchTimeoutExecutor != null) {
-            searchTimeoutExecutor.shutdownNow();
-            searchTimeoutExecutor = null;
-        }
-    }
-
-    private int getStartedSearchCount() {
-        synchronized (startedSearchKeys) {
-            return startedSearchCountOffset + startedSearchKeys.size();
         }
     }
 
@@ -981,23 +756,19 @@ public class FastSearchActivity extends BaseActivity {
     }
 
     private void updateSearchStatus() {
-        if (Looper.myLooper() != Looper.getMainLooper()) {
-            updateSearchStatusOnUiThread();
-            return;
-        }
-        int total = totalSearchCount.get();
-        int pending = allRunCount.get();
-        int finished = Math.max(0, total - pending);
-        int started = Math.min(total, getStartedSearchCount());
+        int total = searchSession.total();
+        int pending = searchSession.pending();
+        int finished = searchSession.finished();
+        int started = searchSession.started();
         int results = getResultCount();
-        int timeouts = timedOutSearchCount.get();
+        int timeouts = searchSession.timedOut();
 
         String firstLine;
         String secondLine;
         if (total <= 0) {
             firstLine = "\u51c6\u5907\u641c\u7d22";
             secondLine = "\u7ed3\u679c 0";
-        } else if (searchPaused && pending > 0) {
+        } else if (searchSession.isPaused() && pending > 0) {
             firstLine = "\u5df2\u6682\u505c " + finished + "/" + total;
             secondLine = "\u7ed3\u679c " + results + " \u00b7 \u5f85 " + pending;
         } else if (pending <= 0) {
@@ -1007,11 +778,11 @@ public class FastSearchActivity extends BaseActivity {
                 secondLine += " \u00b7 \u8d85\u65f6 " + timeouts;
             }
         } else if (started >= total) {
-            firstLine = finished > 0 ? "\u7b49\u6162\u6e90 " + pending : "\u7b49\u5f85\u8fd4\u56de " + pending;
-            secondLine = "\u7ed3\u679c " + results + " \u00b7 \u5b8c\u6210 " + finished + "/" + total;
+            firstLine = "正在搜索";
+            secondLine = "结果 " + results + " · 已处理 " + finished + "/" + total;
         } else {
-            firstLine = "\u641c\u6e90 " + started + "/" + total;
-            secondLine = "\u7ed3\u679c " + results + " \u00b7 \u5f85 " + pending;
+            firstLine = "正在搜索";
+            secondLine = "结果 " + results + " · 搜源 " + started + "/" + total;
         }
         setSearchStatusText(firstLine, secondLine);
     }
@@ -1028,58 +799,10 @@ public class FastSearchActivity extends BaseActivity {
         mSearchTitle.setText(span);
     }
 
-    private class SearchTask implements Runnable {
-        private final String sourceKey;
-        private final String title;
-        private final String searchToken;
-
-        private SearchTask(String sourceKey, String title, String searchToken) {
-            this.sourceKey = sourceKey;
-            this.title = title;
-            this.searchToken = searchToken;
-        }
-
-        @Override
-        public void run() {
-            if (!isSearchPending(sourceKey, searchToken)) return;
-            try {
-                sourceViewModel.getSearch(sourceKey, title, searchToken);
-            } catch (Throwable th) {
-                th.printStackTrace();
-                if (markSearchFinished(sourceKey, searchToken)) {
-                    runOnUiThread(new Runnable() {
-                        @Override
-                        public void run() {
-                            updateSearchStatus();
-                            finishSearchIfDone();
-                        }
-                    });
-                }
-            }
-        }
-    }
-
-    private void cancel() {
-        OkGo.getInstance().cancelTag("search");
-    }
-
     @Override
     protected void onDestroy() {
-        super.onDestroy();
-        cancel();
-        try {
-            if (searchExecutorService != null) {
-                searchExecutorService.shutdownNow();
-                searchExecutorService = null;
-                JsLoader.stopAll();
-            }
-            if (searchTimeoutExecutor != null) {
-                searchTimeoutExecutor.shutdownNow();
-                searchTimeoutExecutor = null;
-            }
-        } catch (Throwable th) {
-            th.printStackTrace();
-        }
+        searchSession.clear();
         EventBus.getDefault().unregister(this);
+        super.onDestroy();
     }
 }

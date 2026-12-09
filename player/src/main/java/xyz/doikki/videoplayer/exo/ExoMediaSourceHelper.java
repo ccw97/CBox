@@ -16,8 +16,10 @@ import com.google.android.exoplayer2.source.rtsp.RtspMediaSource;
 import com.google.android.exoplayer2.upstream.DataSource;
 import com.google.android.exoplayer2.upstream.cache.Cache;
 import com.google.android.exoplayer2.upstream.cache.CacheDataSource;
+import com.google.android.exoplayer2.upstream.cache.CacheKeyFactory;
 import com.google.android.exoplayer2.upstream.cache.LeastRecentlyUsedCacheEvictor;
 import com.google.android.exoplayer2.upstream.cache.SimpleCache;
+import com.google.android.exoplayer2.util.PriorityTaskManager;
 
 import java.io.File;
 import java.util.HashMap;
@@ -34,6 +36,16 @@ public final class ExoMediaSourceHelper {
     private OkHttpDataSource.Factory mHttpDataSourceFactory;
     private Cache mCache;
     private OkHttpClient mClient;
+
+    /** ★ WP1 注入点：player 模块不能反向依赖 app，配置一律由 app 层 configureCache() 注入。 */
+    private volatile boolean mCacheEnabled = false;
+    private long mMaxCacheBytes = 512L * 1024L * 1024L;
+    private CacheKeyFactory mCacheKeyFactory;
+    private PriorityTaskManager mPriorityTaskManager;
+    /** 播放专用 factory（不挂 PTM）。与预缓冲 factory 共享同一个 SimpleCache 与 CacheKeyFactory。 */
+    private CacheDataSource.Factory mCacheDataSourceFactory;
+    /** 预缓冲专用 factory（挂 PTM）。独立实例，避免下载的优先级挡住播放。 */
+    private CacheDataSource.Factory mPrebufferDataSourceFactory;
 
     private ExoMediaSourceHelper(Context context) {
         mAppContext = context.getApplicationContext();
@@ -53,6 +65,51 @@ public final class ExoMediaSourceHelper {
     public void setOkClient(OkHttpClient client) {
         mClient = client;
         mHttpDataSourceFactory = null;
+    }
+
+    /**
+     * app 层注入缓存配置（WP1）。
+     *
+     * @param enabled 打开 isCache 闸门；false 时下面所有缓存代码都不可达
+     * @param maxBytes SimpleCache 的 LRU 上限，<=0 保持默认 512MB
+     * @param keyFactory 规范化缓存键；不得使用 DataSpec.position/length
+     */
+    public void configureCache(boolean enabled, long maxBytes, CacheKeyFactory keyFactory) {
+        mCacheEnabled = enabled;
+        if (maxBytes > 0) {
+            mMaxCacheBytes = maxBytes;
+        }
+        mCacheKeyFactory = keyFactory;
+        if (mPriorityTaskManager == null) {
+            mPriorityTaskManager = new PriorityTaskManager();
+        }
+        // 容量/键变化后旧的 Cache 不能继续用；释放后下次惰性重建
+        Cache old = mCache;
+        mCache = null;
+        mCacheDataSourceFactory = null;
+        mPrebufferDataSourceFactory = null;
+        if (old != null) {
+            try {
+                old.release();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    public boolean isCacheEnabled() {
+        return mCacheEnabled;
+    }
+
+    public void setPriorityTaskManager(PriorityTaskManager manager) {
+        mPriorityTaskManager = manager;
+    }
+
+    /** 供 HlsPrebuffer 复用同一个 factory —— 必须是同一实例，命中才有意义。 */
+    public CacheDataSource.Factory cacheDataSourceFactory() {
+        if (mCacheDataSourceFactory == null) {
+            mCacheDataSourceFactory = buildCacheDataSourceFactory();
+        }
+        return mCacheDataSourceFactory;
     }
 
     public MediaSource getMediaSource(String uri) {
@@ -95,8 +152,7 @@ public final class ExoMediaSourceHelper {
                 return new DashMediaSource.Factory(factory).createMediaSource(MediaItem.fromUri(contentUri));
             case C.TYPE_HLS:
                 return new HlsMediaSource.Factory(factory)
-                        .setExtractorFactory(new ResyncHlsExtractorFactory())
-                        .setLoadErrorHandlingPolicy(new HlsErrorHandlingPolicy())  // 切片快速重试并兼容TS同步异常，保留默认回退
+                        .setLoadErrorHandlingPolicy(new HlsErrorHandlingPolicy())  // 设置自定义错误处理策略，跳过坏的切片
                         .createMediaSource(MediaItem.fromUri(contentUri));
             default:
             case C.TYPE_OTHER:
@@ -170,20 +226,63 @@ public final class ExoMediaSourceHelper {
                 || path.endsWith(".amr");
     }
 
-    private DataSource.Factory getCacheDataSourceFactory() {
+    private CacheDataSource.Factory getCacheDataSourceFactory() {
+        return cacheDataSourceFactory();
+    }
+
+    private CacheDataSource.Factory buildCacheDataSourceFactory() {
         if (mCache == null) {
             mCache = newCache();
         }
-        return new CacheDataSource.Factory()
+        CacheDataSource.Factory factory = new CacheDataSource.Factory()
                 .setCache(mCache)
                 .setUpstreamDataSourceFactory(getDataSourceFactory())
                 .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR);
+        // ★ 规范化键：剥 token/expires 等易变参数；键里绝不含 position/length
+        if (mCacheKeyFactory != null) {
+            factory.setCacheKeyFactory(mCacheKeyFactory);
+        }
+        // ★ 真机修复（11-19）：播放 factory 绝不挂 PTM。
+        // Exo 的 PTM 语义是「数值越小优先级越高」：HlsDownloader 走
+        // createDataSourceForDownloading() 会注册 C.PRIORITY_DOWNLOAD(-1000)，
+        // 播放走 createDataSource() 是 C.PRIORITY_PLAYBACK(0)。
+        // 本工程是「边预缓冲边播放」，若共用挂了 PTM 的 factory，下载会长期占住
+        // 最高优先级，播放侧 PriorityDataSource.proceedOrThrow(0) 抛
+        // PriorityTooLowException → ExoPlaybackException: Source error → 永远转菊花。
+        // PTM 改由 prebufferDataSourceFactory() 单独承载，播放不受其约束。
+        return factory;
+    }
+
+    /**
+     * 供 HlsPrebuffer 使用：与播放 factory 共享同一个 {@link Cache} 实例和
+     * {@link CacheKeyFactory}，因此预缓冲落盘的分片仍能被播放命中。
+     * ★ 只有这个 factory 挂 PTM，带宽仲裁仅作用于预缓冲内部，不波及播放。
+     */
+    public CacheDataSource.Factory prebufferDataSourceFactory() {
+        if (mPrebufferDataSourceFactory == null) {
+            if (mCache == null) {
+                mCache = newCache();
+            }
+            CacheDataSource.Factory factory = new CacheDataSource.Factory()
+                    .setCache(mCache)
+                    .setUpstreamDataSourceFactory(getDataSourceFactory())
+                    .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR);
+            if (mCacheKeyFactory != null) {
+                factory.setCacheKeyFactory(mCacheKeyFactory);
+            }
+            if (mPriorityTaskManager == null) {
+                mPriorityTaskManager = new PriorityTaskManager();
+            }
+            factory.setUpstreamPriorityTaskManager(mPriorityTaskManager);
+            mPrebufferDataSourceFactory = factory;
+        }
+        return mPrebufferDataSourceFactory;
     }
 
     private Cache newCache() {
         return new SimpleCache(
                 new File(externalCacheDir(), "exo-video-cache"),//缓存目录
-                new LeastRecentlyUsedCacheEvictor(512 * 1024 * 1024),//缓存大小，默认512M，使用LRU算法实现
+                new LeastRecentlyUsedCacheEvictor(mMaxCacheBytes),//容量由 app 层注入
                 new ExoDatabaseProvider(mAppContext));
     }
 
@@ -215,6 +314,12 @@ public final class ExoMediaSourceHelper {
             mHttpDataSourceFactory = new OkHttpDataSource.Factory(client);
         }
         return mHttpDataSourceFactory;
+    }
+
+    /** ★ WP1：预缓冲在播放 MediaSource 构建之前启动，需要先把播放 headers 应用到 upstream。 */
+    public void applyRequestHeaders(Map<String, String> headers) {
+        getHttpDataSourceFactory();
+        applyHeaders(headers);
     }
 
     private void applyHeaders(Map<String, String> headers) {

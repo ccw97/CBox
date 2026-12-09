@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Context;
 
 import com.github.tvbox.osc.api.ApiConfig;
+import com.github.tvbox.osc.base.App;
 import com.github.tvbox.osc.bean.IJKCode;
 import com.github.tvbox.osc.player.ExoMediaPlayerFactory;
 import com.github.tvbox.osc.player.IjkMediaPlayer;
@@ -13,6 +14,8 @@ import com.github.tvbox.osc.player.thirdparty.MXPlayer;
 import com.github.tvbox.osc.player.thirdparty.ReexPlayer;
 import com.github.tvbox.osc.player.thirdparty.RemoteTVBox;
 import com.github.tvbox.osc.player.thirdparty.VlcPlayer;
+import com.google.android.exoplayer2.upstream.DataSpec;
+import com.google.android.exoplayer2.upstream.cache.CacheKeyFactory;
 import com.orhanobut.hawk.Hawk;
 
 import org.json.JSONException;
@@ -23,6 +26,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 
 import tv.danmaku.ijk.media.player.IjkLibLoader;
+import xyz.doikki.videoplayer.exo.ExoMediaSourceHelper;
 import xyz.doikki.videoplayer.player.PlayerFactory;
 import xyz.doikki.videoplayer.player.VideoView;
 import xyz.doikki.videoplayer.render.RenderViewFactory;
@@ -136,7 +140,12 @@ public class PlayerHelper {
     }
 
 
+    /** 兼容设置页里两处既有的无参调用（切播放器 / 切渲染方式时重新初始化）。 */
     public static void init() {
+        init(App.getInstance());
+    }
+
+    public static void init(Context context) {
         try {
             tv.danmaku.ijk.media.player.IjkMediaPlayer.loadLibrariesOnce(new IjkLibLoader() {
                 @Override
@@ -148,6 +157,25 @@ public class PlayerHelper {
                     }
                 }
             });
+        } catch (Throwable th) {
+            th.printStackTrace();
+        }
+        // ★ WP1：player 模块不反向依赖 app，缓存配置在这里注入。
+        // maxExoCacheBytes 只做一次 getUsableSpace() 系统调用；若真机实测卡顿再挪到后台。
+        try {
+            final Context app = context.getApplicationContext();
+            ExoMediaSourceHelper helper = ExoMediaSourceHelper.getInstance(app);
+            helper.configureCache(
+                    CachePolicy.exoCacheEnabled(app),
+                    CachePolicy.maxExoCacheBytes(app),
+                    new CacheKeyFactory() {
+                        @Override
+                        public String buildCacheKey(DataSpec dataSpec) {
+                            // 只用 URI，绝不使用 dataSpec.position / length
+                            return NormalizedUri.mediaCacheKey(dataSpec.uri.toString());
+                        }
+                    });
+            // PriorityTaskManager 由 player 模块内部持有，避免 app 依赖 exoplayer-common
         } catch (Throwable th) {
             th.printStackTrace();
         }

@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  设置页「源实验室」分组（方案 6.2）。
+  这是入口页：显示上次扫描摘要与免责，按 OK 进入按 6.3 线框实现的主界面。
+  不在此处重复实现一套扫描 UI，避免出现两份会漂移的界面代码。
+-->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:paddingLeft="@dimen/vs_40"
+    android:paddingRight="@dimen/vs_40"
+    android:paddingTop="@dimen/vs_20">
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="源实验室"
+        android:textColor="@android:color/white"
+        android:textSize="@dimen/ts_30"
+        android:textStyle="bold" />
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="@dimen/vs_12"
+        android:text="扫描并验证订阅源，按响应速度与可达率筛选，聚合成本机可直接使用的配置。\n五层校验：可达 → 结构 → 新鲜度 → 依赖可达 → 直播抽样测流。"
+        android:textColor="@color/color_CCFFFFFF"
+        android:textSize="@dimen/ts_20" />
+
+    <TextView
+        android:id="@+id/tvLabLastScan"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="@dimen/vs_20"
+        android:background="@color/color_000000_30"
+        android:padding="@dimen/vs_12"
+        android:text="上次扫描：暂无记录"
+        android:textColor="@android:color/white"
+        android:textSize="@dimen/ts_20" />
+
+    <TextView
+        android:id="@+id/btnEnterLab"
+        style="@style/LabPrimaryButton"
+        android:layout_width="wrap_content"
+        android:layout_marginTop="@dimen/vs_25"
+        android:minWidth="@dimen/vs_300"
+        android:text="▶  进入源实验室" />
+
+    <TextView
+        android:id="@+id/tvLabEntryDisclaimer"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="@dimen/vs_20"
+        android:text="仅验证通过的源才会保存"
+        android:textColor="@color/color_FFFFFF_50"
+        android:textSize="@dimen/ts_16" />
+</LinearLayout>

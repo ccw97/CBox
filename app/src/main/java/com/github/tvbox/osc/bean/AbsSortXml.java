@@ -13,6 +13,7 @@ import java.util.List;
 @XStreamAlias("rss")
 public class AbsSortXml implements Serializable {
     public String sourceKey;
+    public transient boolean recommendationUpdate;
 
     @XStreamAlias("class")
     public MovieSort classes;

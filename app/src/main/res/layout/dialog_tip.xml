@@ -13,17 +13,31 @@
         android:padding="@dimen/vs_30">
 
 
-        <TextView
-            android:id="@+id/tipInfo"
-            android:layout_width="wrap_content"
+        <!-- 原为 lineSpacingExtra=@dimen/ts_50 + multiplier=0：长文本会把下方按钮
+             挤出屏幕，导致对话框无法确认（真机截图发现）。改为正常行距。
+             ★ 二次修复（真机·手机）：dimen 全是 mm（为电视大屏设计），三段免责文案
+             在 24mm 字号下于手机会把按钮彻底顶出屏幕——降行距治标未治本。
+             用带 maxHeight 的 ScrollView 包住正文：短文案高度自适应（不影响其他弹窗），
+             长文案在 220dp 处封顶滚动，按钮永远留在可视区。dp 而非 mm，跨设备一致。 -->
+        <ScrollView
+            android:id="@+id/scrollTip"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_gravity="center"
-            android:lineSpacingExtra="@dimen/ts_50"
-            android:lineSpacingMultiplier="0"
-            android:textAlignment="gravity"
-            android:textColor="@color/dialog_text_primary"
-            android:textSize="@dimen/ts_24"
-            tools:text="1111111111111111111111111111111111111111111111111111" />
+            android:maxHeight="220dp"
+            android:fillViewport="false">
+
+            <TextView
+                android:id="@+id/tipInfo"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center_horizontal"
+                android:lineSpacingExtra="@dimen/vs_6"
+                android:lineSpacingMultiplier="1"
+                android:textAlignment="gravity"
+                android:textColor="@color/dialog_text_primary"
+                android:textSize="@dimen/ts_24"
+                tools:text="1111111111111111111111111111111111111111111111111111" />
+        </ScrollView>
 
 
         <LinearLayout

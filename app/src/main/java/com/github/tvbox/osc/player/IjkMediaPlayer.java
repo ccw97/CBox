@@ -4,7 +4,10 @@ import android.content.Context;
 import android.text.TextUtils;
 
 import com.github.tvbox.osc.api.ApiConfig;
+import com.github.tvbox.osc.base.App;
 import com.github.tvbox.osc.bean.IJKCode;
+import com.github.tvbox.osc.util.CachePolicy;
+import com.github.tvbox.osc.util.NormalizedUri;
 import com.github.tvbox.osc.server.ControlManager;
 import com.github.tvbox.osc.util.AudioTrackMemory;
 import com.github.tvbox.osc.util.FileUtils;
@@ -104,18 +107,26 @@ public class IjkMediaPlayer extends IjkPlayer {
 
                 case CACHE_VIDEO:
                     if (Hawk.get(HawkConfig.IJK_CACHE_PLAY, false)) {
-                        String cachePath = FileUtils.getCachePath() + "/ijkcaches/";
+                        String cachePath = FileUtils.getMediaCachePath();
                         File cacheFile = new File(cachePath);
                         if (!cacheFile.exists()) cacheFile.mkdirs();
-                        String tmpMd5 = MD5.string2MD5(path);
-                        String cacheFilePath = cachePath + tmpMd5 + ".file";
-                        String cacheMapPath = cachePath + tmpMd5 + ".map";
+                        String key = MD5.string2MD5(NormalizedUri.mediaCacheKey(path)
+                                + "|" + NormalizedUri.headerFingerprint(headers));
+                        String cacheFilePath = cachePath + key + ".file";
+                        String cacheMapPath = cachePath + key + ".map";
 
                         mMediaPlayer.setOption(tv.danmaku.ijk.media.player.IjkMediaPlayer.OPT_CATEGORY_FORMAT, "cache_file_path", cacheFilePath);
                         mMediaPlayer.setOption(tv.danmaku.ijk.media.player.IjkMediaPlayer.OPT_CATEGORY_FORMAT, "cache_map_path", cacheMapPath);
                         mMediaPlayer.setOption(tv.danmaku.ijk.media.player.IjkMediaPlayer.OPT_CATEGORY_FORMAT, "parse_cache_map", 1);
                         mMediaPlayer.setOption(tv.danmaku.ijk.media.player.IjkMediaPlayer.OPT_CATEGORY_FORMAT, "auto_save_map", 1);
-                        mMediaPlayer.setOption(tv.danmaku.ijk.media.player.IjkMediaPlayer.OPT_CATEGORY_FORMAT, "cache_max_capacity", 60 * 1024 * 1024);
+
+                        // 修复 1/4：容量由 CachePolicy 统一计算（下限 256MB，按配额与剩余存储封顶）。
+                        // ★ setDataSource 在主线程调用，绝不能在这里发 HEAD/Range 网络请求，
+                        //   否则 NetworkOnMainThreadException / 冷启动卡顿；内容长度未知时按保守下限。
+                        long capacity = CachePolicy.ijkFileCapacity(App.getInstance(), 0L);
+                        long forwards = Math.max(8L * 1024 * 1024, capacity / 3L);
+                        mMediaPlayer.setOption(tv.danmaku.ijk.media.player.IjkMediaPlayer.OPT_CATEGORY_FORMAT, "cache_max_capacity", capacity);
+                        mMediaPlayer.setOption(tv.danmaku.ijk.media.player.IjkMediaPlayer.OPT_CATEGORY_FORMAT, "cache_file_forwards_capacity", forwards);
                         path = "ijkio:cache:ffio:" + path;
                     }
                     break;

@@ -227,6 +227,9 @@ public class IjkPlayer extends AbstractPlayer implements IMediaPlayer.OnErrorLis
 
     @Override
     public boolean onInfo(IMediaPlayer mp, int what, int extra) {
+        if (mp == mMediaPlayer && what == IMediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+            mPlayerEventListener.onInfo(AbstractPlayer.MEDIA_INFO_VIDEO_FIRST_FRAME, 0);
+        }
         mPlayerEventListener.onInfo(what, extra);
         return true;
     }

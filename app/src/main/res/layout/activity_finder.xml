@@ -1,0 +1,508 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  方案 6.3「主界面线框（1280x720）」实现。
+  三区结构：顶部标题栏 / 中部左参数面板(320) + 右执行状态 / 底部结果表。
+  LabLayoutContractTest 会把这些控件 id 作为契约逐条校验，防止再次退化成
+  v0.3 那种「复用旧 Activity + 横排几个按钮」的形态。
+-->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#F0000000"
+    android:orientation="vertical">
+
+    <!-- ===== 顶部标题栏（线框 56px）===== -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="@dimen/vs_56"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingLeft="@dimen/vs_40"
+        android:paddingRight="@dimen/vs_40">
+
+        <View
+            android:layout_width="@dimen/vs_5"
+            android:layout_height="@dimen/vs_40"
+            android:layout_marginEnd="@dimen/vs_15"
+            android:layout_marginRight="@dimen/vs_15"
+            android:background="@color/color_FFB800" />
+
+        <TextView
+            android:id="@+id/tvLabTitle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:clickable="true"
+            android:focusable="true"
+            android:text="‹ 返回    源实验室"
+            android:textColor="@android:color/white"
+            android:textSize="@dimen/ts_28"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btnDiscoveryInputs"
+            style="@style/LabToggle"
+            android:layout_width="wrap_content"
+            android:layout_height="match_parent"
+            android:layout_marginLeft="@dimen/vs_20"
+            android:layout_marginStart="@dimen/vs_20"
+            android:text="订阅与发现目录" />
+
+        <View
+            android:layout_width="0dp"
+            android:layout_height="1dp"
+            android:layout_weight="1" />
+
+        <TextView
+            android:id="@+id/tvLabStatus"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="@dimen/vs_20"
+            android:layout_marginRight="@dimen/vs_20"
+            android:text="● 就绪"
+            android:textColor="@color/color_00FF0A"
+            android:textSize="@dimen/ts_20" />
+
+        <TextView
+            android:id="@+id/tvLabClock"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="--:--"
+            android:textColor="@color/color_CCFFFFFF"
+            android:textSize="@dimen/ts_20" />
+    </LinearLayout>
+
+    <!-- ===== 中部：左参数面板 + 右执行状态 ===== -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="4"
+        android:orientation="horizontal"
+        android:paddingLeft="@dimen/vs_40"
+        android:paddingRight="@dimen/vs_40">
+
+        <!-- 左：参数面板，固定 320（6.3 布局要点） -->
+        <LinearLayout
+            android:id="@+id/paramPanel"
+            android:layout_width="@dimen/vs_320"
+            android:layout_height="match_parent"
+            android:layout_marginEnd="@dimen/vs_20"
+            android:layout_marginRight="@dimen/vs_20"
+            android:background="@color/color_000000_30"
+            android:orientation="vertical"
+            android:padding="@dimen/vs_12">
+
+            <!-- ★ 真机修复（Android 12/480dpi）：面板原本是固定高 LinearLayout，
+                 8 个控件内容总高远超面板高度，导致「开始扫描」被压成半截字、
+                 「终止」被挤出且无法下滑。包进 ScrollView 让内容可滚动。
+                 不用 android:maxHeight——API 31 实测对 ScrollView 失效。 -->
+            <ScrollView
+                android:id="@+id/paramScroll"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:fillViewport="false"
+                android:scrollbars="none">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="@dimen/vs_8"
+                android:text="参数"
+                android:textColor="@color/color_FFB800"
+                android:textSize="@dimen/ts_22"
+                android:textStyle="bold" />
+
+            <!-- Stepper：点播上限 -->
+            <LinearLayout
+                android:id="@+id/stepVodLimit"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="@dimen/vs_6"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="点播上限"
+                    android:textColor="@android:color/white"
+                    android:textSize="@dimen/ts_18" />
+
+                <TextView
+                    android:id="@+id/stepVodMinus"
+                    style="@style/LabStepperButton"
+                    android:text="－" />
+
+                <TextView
+                    android:id="@+id/tvVodValue"
+                    android:layout_width="@dimen/vs_40"
+                    android:layout_height="wrap_content"
+                    android:gravity="center"
+                    android:text="8"
+                    android:textColor="@android:color/white"
+                    android:textSize="@dimen/ts_20" />
+
+                <TextView
+                    android:id="@+id/stepVodPlus"
+                    style="@style/LabStepperButton"
+                    android:text="＋" />
+            </LinearLayout>
+
+            <!-- Stepper：直播上限 -->
+            <LinearLayout
+                android:id="@+id/stepLiveLimit"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="@dimen/vs_6"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="直播上限"
+                    android:textColor="@android:color/white"
+                    android:textSize="@dimen/ts_18" />
+
+                <TextView
+                    android:id="@+id/stepLiveMinus"
+                    style="@style/LabStepperButton"
+                    android:text="－" />
+
+                <TextView
+                    android:id="@+id/tvLiveValue"
+                    android:layout_width="@dimen/vs_40"
+                    android:layout_height="wrap_content"
+                    android:gravity="center"
+                    android:text="4"
+                    android:textColor="@android:color/white"
+                    android:textSize="@dimen/ts_20" />
+
+                <TextView
+                    android:id="@+id/stepLivePlus"
+                    style="@style/LabStepperButton"
+                    android:text="＋" />
+            </LinearLayout>
+
+            <!-- Stepper：时效天数 -->
+            <LinearLayout
+                android:id="@+id/stepDays"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="@dimen/vs_10"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="时效天数"
+                    android:textColor="@android:color/white"
+                    android:textSize="@dimen/ts_18" />
+
+                <TextView
+                    android:id="@+id/stepDaysMinus"
+                    style="@style/LabStepperButton"
+                    android:text="－" />
+
+                <TextView
+                    android:id="@+id/tvDaysValue"
+                    android:layout_width="@dimen/vs_40"
+                    android:layout_height="wrap_content"
+                    android:gravity="center"
+                    android:text="45"
+                    android:textColor="@android:color/white"
+                    android:textSize="@dimen/ts_20" />
+
+                <TextView
+                    android:id="@+id/stepDaysPlus"
+                    style="@style/LabStepperButton"
+                    android:text="＋" />
+            </LinearLayout>
+
+            <!-- 三个开关 -->
+            <TextView
+                android:id="@+id/toggleSelfContained"
+                style="@style/LabToggle"
+                android:text="☐ 自包含（依赖落地）" />
+
+            <TextView
+                android:id="@+id/toggleFast"
+                style="@style/LabToggle"
+                android:text="☐ 快速模式（跳过测流）" />
+
+            <TextView
+                android:id="@+id/toggleSeedOnly"
+                style="@style/LabToggle"
+                android:text="☐ 仅用内置种子" />
+
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="@dimen/vs_6" />
+
+            <TextView
+                android:id="@+id/btnStartScan"
+                style="@style/LabPrimaryButton"
+                android:text="▶  开始扫描" />
+
+            <TextView
+                android:id="@+id/btnStopScan"
+                style="@style/LabPrimaryButton"
+                android:text="■  终止" />
+            </LinearLayout>
+            </ScrollView>
+        </LinearLayout>
+
+        <!-- 右：执行状态（线框宽 896） -->
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="@dimen/vs_8"
+                android:text="执行状态"
+                android:textColor="@color/color_FFB800"
+                android:textSize="@dimen/ts_22"
+                android:textStyle="bold" />
+
+            <!-- 四阶段方块 -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="@dimen/vs_10"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/stage1"
+                    style="@style/LabStage"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="① 发现" />
+
+                <TextView
+                    android:id="@+id/stage2"
+                    style="@style/LabStage"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="② 校验" />
+
+                <TextView
+                    android:id="@+id/stage3"
+                    style="@style/LabStage"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="③ 本地" />
+
+                <TextView
+                    android:id="@+id/stage4"
+                    style="@style/LabStage"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="④ 聚合" />
+            </LinearLayout>
+
+            <ProgressBar
+                android:id="@+id/pbScan"
+                style="?android:attr/progressBarStyleHorizontal"
+                android:layout_width="match_parent"
+                android:layout_height="@dimen/vs_10"
+                android:max="100"
+                android:progress="0"
+                android:progressDrawable="@drawable/lab_progress" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="@dimen/vs_8"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/tvProgress"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="0%   00:00"
+                    android:textColor="@android:color/white"
+                    android:textSize="@dimen/ts_20" />
+
+                <TextView
+                    android:id="@+id/tvStats"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="2"
+                    android:gravity="end"
+                    android:text="已通过 0 / 0     候选 0     命中 0"
+                    android:textColor="@color/color_CCFFFFFF"
+                    android:textSize="@dimen/ts_18" />
+            </LinearLayout>
+
+            <!-- 实时日志，最多 6 行 -->
+            <TextView
+                android:id="@+id/tvLog"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:background="@color/color_32364E"
+                android:ellipsize="end"
+                android:gravity="top"
+                android:lineSpacingExtra="@dimen/vs_2"
+                android:maxLines="6"
+                android:padding="@dimen/vs_10"
+                android:text="等待开始扫描…"
+                android:textColor="@color/color_CCFFFFFF"
+                android:textSize="@dimen/ts_16" />
+
+            <TextView
+                android:id="@+id/tvMetrics"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/vs_8"
+                android:text="指标：站点 — · 直播 — 组 · 依赖 — · —s"
+                android:textColor="@color/color_CCFFFFFF"
+                android:textSize="@dimen/ts_16" />
+
+            <TextView
+                android:id="@+id/tvDisclaimer"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/vs_6"
+                android:text="仅验证通过的源才会保存"
+                android:textColor="@color/color_FFFFFF_50"
+                android:textSize="@dimen/ts_14" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- ===== 底部：结果 Tab 行 + 6 列表格 + 详情面板 ===== -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="2"
+        android:orientation="vertical"
+        android:paddingLeft="@dimen/vs_40"
+        android:paddingRight="@dimen/vs_40">
+
+        <!-- Tab 行（线框 48px） -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="@dimen/vs_48"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/btnTabVod"
+                style="@style/LabTab"
+                android:text="点播源 0" />
+
+            <TextView
+                android:id="@+id/btnTabLive"
+                style="@style/LabTab"
+                android:text="直播源 0" />
+
+            <View
+                android:layout_width="0dp"
+                android:layout_height="1dp"
+                android:layout_weight="1" />
+
+            <TextView
+                android:id="@+id/toggleOnlyOk"
+                style="@style/LabTab"
+                android:text="☐ 仅显示可用" />
+
+            <TextView
+                android:id="@+id/btnVerifiedSites"
+                style="@style/LabTab"
+                android:text="实播精选" />
+
+            <TextView
+                android:id="@+id/btnApplyResult"
+                style="@style/LabTab"
+                android:text="应用此结果 ▶" />
+        </LinearLayout>
+
+        <!-- 表头：6 列 -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="@color/color_32364E"
+            android:orientation="horizontal"
+            android:paddingTop="@dimen/vs_4"
+            android:paddingBottom="@dimen/vs_4">
+
+            <TextView
+                android:id="@+id/tvHead0"
+                style="@style/LabHead"
+                android:layout_weight="1"
+                android:text="#" />
+
+            <TextView
+                android:id="@+id/tvHead1"
+                style="@style/LabHead"
+                android:layout_weight="2"
+                android:text="状态" />
+
+            <TextView
+                android:id="@+id/tvHead2"
+                style="@style/LabHead"
+                android:layout_weight="2"
+                android:text="响应" />
+
+            <TextView
+                android:id="@+id/tvHead3"
+                style="@style/LabHead"
+                android:layout_weight="2"
+                android:text="站点" />
+
+            <TextView
+                android:id="@+id/tvHead4"
+                style="@style/LabHead"
+                android:layout_weight="5"
+                android:text="地址" />
+
+            <TextView
+                android:id="@+id/tvHead5"
+                style="@style/LabHead"
+                android:layout_weight="2"
+                android:text="更新时间" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:orientation="horizontal">
+
+            <com.owen.tvrecyclerview.widget.TvRecyclerView
+                android:id="@+id/scanResultList"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1" />
+
+            <!-- 6.4：焦点落到结果行时弹出详情面板（宽 380） -->
+            <TextView
+                android:id="@+id/detailPanel"
+                android:layout_width="@dimen/vs_380"
+                android:layout_height="match_parent"
+                android:background="@color/color_32364E"
+                android:padding="@dimen/vs_12"
+                android:text="选中一行查看详情"
+                android:textColor="@color/color_CCFFFFFF"
+                android:textSize="@dimen/ts_16"
+                android:visibility="gone" />
+        </LinearLayout>
+    </LinearLayout>
+</LinearLayout>

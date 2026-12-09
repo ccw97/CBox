@@ -3,6 +3,8 @@ plugins {
     id 'com.chaquo.python'
 }
 
+def pythonExecutable = providers.gradleProperty('cboxBuildPython').orNull
+
 android {
     compileSdk 33
 
@@ -10,7 +12,9 @@ android {
         minSdkVersion 19
         targetSdkVersion 28
         python {
-            buildPython("D:/Programs/Python/Python38/python.exe")
+            if (pythonExecutable) {
+                buildPython(pythonExecutable)
+            }
             pip {
                 install "lxml"
                 install "ujson"

@@ -128,15 +128,39 @@ public class LocalIPAddress {
         return isIPv4Address(str) || isIPv6Address(str);
     }
 
+    /**
+     * ① 链路层：是否存在一条「已连接」的 WiFi / 移动网络。
+     *
+     * <p>★ <b>本方法不判断外网可达</b>。已连 WiFi 但 DNS 全失败、路由器断外网、
+     * 运营商劫持等场景，这里依然返回 true —— 这就是 2026-11-17 记录的「假在线」盲区。
+     * 需要判断「能不能真的上网」时，<b>请改用
+     * {@code com.github.tvbox.osc.finder.Reachability.check(Context)}</b>（后台线程调用，
+     * 内含无连接短路 + DNS/TCP 实测）。本方法只作为它的第一层快速短路，
+     * 语义保持为「有连接」，避免影响其它调用方。
+     *
+     * <p>另修两处防御：{@code ConnectivityManager} 为 null、{@code getAllNetworkInfo()}
+     * 为 null 时返回 false，不再抛异常让调用方误判成「在线」。
+     */
     public static boolean isNetworkAvailable(final Context context) {
         boolean hasWifoCon = false;
         boolean hasMobileCon = false;
 
         ConnectivityManager cm = (ConnectivityManager) context.getSystemService(context.CONNECTIVITY_SERVICE);
+        if (cm == null) {
+            return false;
+        }
         NetworkInfo[] netInfos = cm.getAllNetworkInfo();
+        if (netInfos == null) {
+            return false;
+        }
         for (NetworkInfo net : netInfos) {
-
+            if (net == null) {
+                continue;
+            }
             String type = net.getTypeName();
+            if (type == null) {
+                continue;
+            }
             if (type.equalsIgnoreCase("WIFI")) {
                 if (net.isConnected()) {
                     hasWifoCon = true;

@@ -58,7 +58,7 @@ public class ApiHistoryDialogAdapter extends ListAdapter<String, ApiHistoryDialo
     public void setData(List<String> newData, int defaultSelect) {
         data.clear();
         data.addAll(newData);
-        select = data.get(defaultSelect);
+        select = defaultSelect >= 0 && defaultSelect < data.size() ? data.get(defaultSelect) : "";
         notifyDataSetChanged();
     }
 
@@ -87,7 +87,8 @@ public class ApiHistoryDialogAdapter extends ListAdapter<String, ApiHistoryDialo
             public void onClick(View v) {
                 if (select.equals(value))
                     return;
-                notifyItemChanged(data.indexOf(select));
+                int previous = data.indexOf(select);
+                if (previous >= 0) notifyItemChanged(previous);
                 select = value;
                 notifyItemChanged(data.indexOf(value));
                 dialogInterface.click(value);

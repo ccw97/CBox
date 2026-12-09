@@ -10,7 +10,8 @@ import android.content.DialogInterface;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
-import android.util.TypedValue;
+import androidx.lifecycle.MutableLiveData;
+import com.lzy.okgo.OkGo;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
@@ -24,7 +25,6 @@ import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.constraintlayout.widget.ConstraintLayout;
-import androidx.lifecycle.Observer;
 import androidx.lifecycle.ViewModelProvider;
 import androidx.recyclerview.widget.DiffUtil;
 import androidx.recyclerview.widget.RecyclerView;
@@ -35,6 +35,7 @@ import com.github.tvbox.osc.api.ApiConfig;
 import com.github.tvbox.osc.base.BaseActivity;
 import com.github.tvbox.osc.base.BaseLazyFragment;
 import com.github.tvbox.osc.bean.AbsSortXml;
+import com.github.tvbox.osc.bean.ConfigBean;
 import com.github.tvbox.osc.bean.Movie;
 import com.github.tvbox.osc.bean.MovieSort;
 import com.github.tvbox.osc.bean.SourceBean;
@@ -52,6 +53,7 @@ import com.github.tvbox.osc.ui.tv.widget.FixedSpeedScroller;
 import com.github.tvbox.osc.ui.tv.widget.NoScrollViewPager;
 import com.github.tvbox.osc.ui.tv.widget.ViewObj;
 import com.github.tvbox.osc.util.AppManager;
+import com.github.tvbox.osc.util.ConfigManager;
 import com.github.tvbox.osc.util.DefaultConfig;
 import com.github.tvbox.osc.util.FastClickCheckUtil;
 import com.github.tvbox.osc.util.FileUtils;
@@ -74,15 +76,16 @@ import java.lang.reflect.Field;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 
 import me.jessyan.autosize.utils.AutoSizeUtils;
 
 public class HomeActivity extends BaseActivity {
     private LinearLayout topLayout;
-    private LinearLayout contentLayout;
     private TextView tvDate;
     private TextView tvName;
     private TvRecyclerView mGridView;
@@ -97,14 +100,16 @@ public class HomeActivity extends BaseActivity {
     private int currentSelected = 0;
     private int sortFocused = 0;
     public View sortFocusView = null;
-    private String loadingSourceKey;
-    private String previousHomeName;
-    private SourceBean previousHomeSource;
     private boolean homeSortLoading = false;
     private boolean refreshHomeRec = false;
+    private final Set<String> attemptedConfigIds = new LinkedHashSet<>();
     private final Handler mHandler = new Handler();
     private long mExitTime = 0;
     private boolean eventBusRegistered = false;
+    private boolean homeResumed;
+    private boolean manualHomeRefresh;
+    private Toast homeFeedback;
+    private boolean configReloadPending;
     private final Runnable mRunnable = new Runnable() {
         @SuppressLint("SetTextI18n")
         @Override
@@ -115,30 +120,9 @@ public class HomeActivity extends BaseActivity {
             mHandler.postDelayed(this, 1000);
         }
     };
-    private final Runnable refreshTopInfoTextSizeRunnable = new Runnable() {
-        @Override
-        public void run() {
-            refreshTopInfoTextSize();
-        }
-    };
-    private final Runnable refreshTopLayoutRunnable = new Runnable() {
-        @Override
-        public void run() {
-            if (topLayout == null || isActivityUnavailable() || currentSelected != 0 || topHide != 0) {
-                return;
-            }
-            // OnePlus devices may finish applying immersive mode after the first measure.
-            // Re-apply the visible top state once the final display metrics are available.
-            hideSysBar();
-            ViewGroup.MarginLayoutParams params = (ViewGroup.MarginLayoutParams) topLayout.getLayoutParams();
-            params.topMargin = AutoSizeUtils.mm2px(HomeActivity.this, 10.0f);
-            params.height = AutoSizeUtils.mm2px(HomeActivity.this, 50.0f);
-            topLayout.setLayoutParams(params);
-            topLayout.setAlpha(1.0f);
-            refreshTopInfoTextSize();
-            topLayout.requestLayout();
-        }
-    };
+    private static final long HOME_LOAD_BUDGET_MS = 8000L;
+    private MutableLiveData<AbsSortXml> homeRequest;
+    private Runnable homeDeadline;
 
     @Override
     protected int getLayoutResID() {
@@ -146,7 +130,7 @@ public class HomeActivity extends BaseActivity {
     }
 
     @Override
-    protected boolean shouldRefreshAutoSize() {
+    protected boolean useStableLandscapeSize() {
         return true;
     }
 
@@ -172,7 +156,6 @@ public class HomeActivity extends BaseActivity {
         this.topLayout = findViewById(R.id.topLayout);
         this.tvDate = findViewById(R.id.tvDate);
         this.tvName = findViewById(R.id.tvName);
-        this.contentLayout = findViewById(R.id.contentLayout);
         this.mGridView = findViewById(R.id.mGridView);
         this.mViewPager = findViewById(R.id.mViewPager);
         this.sortAdapter = new SortAdapter();
@@ -310,52 +293,69 @@ public class HomeActivity extends BaseActivity {
                 return true;
             }
         });
-        setLoadSir(this.contentLayout);
+        // 启动 10 秒后静默检查一次更新（24 小时节流；未配置更新源时是空操作）
+        mHandler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (!isActivityUnavailable()) {
+                    com.github.tvbox.osc.update.UpdateManager.checkSilently(HomeActivity.this);
+                }
+            }
+        }, 10_000);
         //mHandler.postDelayed(mFindFocus, 500);
     }
 
 
-    private boolean skipNextUpdate = false;
-
     private void initViewModel() {
         sourceViewModel = new ViewModelProvider(this).get(SourceViewModel.class);
-        sourceViewModel.sortResult.observe(this, new Observer<AbsSortXml>() {
-            @Override
-            public void onChanged(AbsSortXml absXml) {
-                if (skipNextUpdate) {
-                    skipNextUpdate = false;
-                    return;
-                }
-                if (!homeSortLoading && loadingSourceKey == null) {
-                    return;
-                }
-                if (absXml != null && absXml.sourceKey != null && loadingSourceKey != null && !loadingSourceKey.equals(absXml.sourceKey)) {
-                    return;
-                }
-                SourceBean home = ApiConfig.get().getHomeSourceBean();
-                showSuccess();
-                clearHomePages();
-                List<MovieSort.SortData> newSortData;
-                if (absXml != null && absXml.classes != null && absXml.classes.sortList != null) {
-                    newSortData = DefaultConfig.adjustSort(ApiConfig.get().getHomeSourceBean().getKey(), absXml.classes.sortList, true);
-                } else {
-                    newSortData = DefaultConfig.adjustSort(ApiConfig.get().getHomeSourceBean().getKey(), new ArrayList<>(), true);
-                }
-                updateSortData(newSortData);
-                initViewPager(absXml);
-                updateHomeRec(absXml);
-                if (home != null && home.getName() != null && !home.getName().isEmpty()) tvName.setText(home.getName());
-                tvName.clearAnimation();
-                homeSortLoading = false;
-                loadingSourceKey = null;
-                previousHomeName = null;
-                previousHomeSource = null;
-            }
-        });
+        renderHome(null);
+    }
+
+    private void renderHome(AbsSortXml result) {
+        SourceBean home = ApiConfig.get().getHomeSourceBean();
+        clearHomePages();
+        List<MovieSort.SortData> categories = result != null && result.classes != null
+                && result.classes.sortList != null ? result.classes.sortList : new ArrayList<>();
+        String key = home.getKey();
+        updateSortData(DefaultConfig.adjustSort(key == null ? "" : key, categories, true));
+        initViewPager(result);
+        updateHomeRec(result);
+        if (home.getName() != null && !home.getName().isEmpty()) tvName.setText(home.getName());
+    }
+
+    private void stopHomeRequest() {
+        if (homeDeadline != null) mHandler.removeCallbacks(homeDeadline);
+        homeDeadline = null;
+        if (homeRequest != null) {
+            homeRequest.removeObservers(this);
+            OkGo.getInstance().cancelTag(homeRequest);
+            homeRequest = null;
+        }
+    }
+
+    private void finishHomeFailure(boolean showAutomaticFailure) {
+        cancelHomeSortLoading();
+        boolean manual = manualHomeRefresh;
+        manualHomeRefresh = false;
+        if (manual || showAutomaticFailure) {
+            showHomeFeedback(manual ? "刷新失败，已保留当前内容" : "主页源暂未响应，请重试或换源");
+        }
+    }
+
+    private boolean canShowHomeFeedback() {
+        return homeResumed && currentSelected == 0 && hasWindowFocus() && !isActivityUnavailable();
+    }
+
+    private void showHomeFeedback(String message) {
+        if (!canShowHomeFeedback()) return;
+        if (homeFeedback != null) homeFeedback.cancel();
+        homeFeedback = Toast.makeText(this, message, Toast.LENGTH_SHORT);
+        homeFeedback.show();
     }
 
     private boolean dataInitOk = false;
     private boolean jarInitOk = false;
+    private boolean searchSpiderWarmStarted = false;
     private TipDialog mConfigErrorDialog;
 
     private void initData() {
@@ -369,15 +369,18 @@ public class HomeActivity extends BaseActivity {
             if (!useCacheConfig && Hawk.get(HawkConfig.DEFAULT_LOAD_LIVE, false)) {
                 jumpActivity(LivePlayActivity.class);
             }
+            //爬虫预热 仅首次加载
+            if(!useCacheConfig)warmSearchSpidersOnce();
             return;
         }
         tvNameAnimation();
-        showLoading();
         if (dataInitOk && !jarInitOk) {
             if (!ApiConfig.get().getSpider().isEmpty()) {
+                final String version = ApiConfig.get().getHomeConfigVersion();
                 ApiConfig.get().loadJar(useCacheConfig, ApiConfig.get().getSpider(), new ApiConfig.LoadConfigCallback() {
                     @Override
                     public void success() {
+                        if (isActivityUnavailable() || !version.equals(ApiConfig.get().getHomeConfigVersion())) return;
                         jarInitOk = true;
                         mHandler.postDelayed(new Runnable() {
                             @Override
@@ -393,34 +396,32 @@ public class HomeActivity extends BaseActivity {
                         mHandler.post(new Runnable() {
                             @Override
                             public void run() {
-                                Toast.makeText(HomeActivity.this, msg, Toast.LENGTH_SHORT).show();
+                                showHomeFeedback(msg);
                             }
                         });
                     }
 
                     @Override
                     public void error(String msg) {
-                        jarInitOk = true;
-                        dataInitOk = true;
-                        mHandler.postDelayed(new Runnable() {
-                            @Override
-                            public void run() {
-                                Toast.makeText(HomeActivity.this, msg+" jar load err", Toast.LENGTH_SHORT).show();
-                                initData();
-                            }
-                        },50);
+                        mHandler.post(() -> {
+                            if (isActivityUnavailable() || !version.equals(ApiConfig.get().getHomeConfigVersion())) return;
+                            LOG.w("主页站点组件加载失败：" + msg);
+                            jarInitOk = true;
+                            initData();
+                        });
                     }
                 });
             }
             return;
         }
-        ApiConfig.get().loadConfig(useCacheConfig, new ApiConfig.LoadConfigCallback() {
+        recordCurrentConfigAttempt();
+        ApiConfig.get().loadHomeConfig(new ApiConfig.LoadConfigCallback() {
             @Override
             public void notice(String msg) {
                 mHandler.post(new Runnable() {
                     @Override
                     public void run() {
-                        Toast.makeText(HomeActivity.this, msg, Toast.LENGTH_SHORT).show();
+                        showHomeFeedback(msg);
                     }
                 });
             }
@@ -441,89 +442,202 @@ public class HomeActivity extends BaseActivity {
 
             @Override
             public void error(String msg) {
-                if (msg.equalsIgnoreCase("-1")) {
-                    mHandler.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            dataInitOk = true;
-                            jarInitOk = true;
-                            initData();
-                        }
-                    });
-                    return;
-                }
-                mHandler.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (isActivityUnavailable()) {
-                            return;
-                        }
-                        if (mConfigErrorDialog == null)
-                            mConfigErrorDialog = new TipDialog(HomeActivity.this, msg, "重试", "取消", new TipDialog.OnListener() {
-                                @Override
-                                public void left() {
-                                    mHandler.post(new Runnable() {
-                                        @Override
-                                        public void run() {
-                                            dismissConfigErrorDialog();
-                                            initData();
-                                        }
-                                    });
-                                }
-
-                                @Override
-                                public void right() {
-                                    dataInitOk = true;
-                                    jarInitOk = true;
-                                    mHandler.post(new Runnable() {
-                                        @Override
-                                        public void run() {
-                                            dismissConfigErrorDialog();
-                                            initData();
-                                        }
-                                    });
-                                }
-
-                                @Override
-                                public void cancel() {
-                                    dataInitOk = true;
-                                    jarInitOk = true;
-                                    mHandler.post(new Runnable() {
-                                        @Override
-                                        public void run() {
-                                            dismissConfigErrorDialog();
-                                            initData();
-                                        }
-                                    });
-                                }
-                            });
-                        if (!mConfigErrorDialog.isShowing())
-                            mConfigErrorDialog.show();
-                    }
+                mHandler.post(() -> {
+                    if (isActivityUnavailable()) return;
+                    if ("-1".equalsIgnoreCase(msg) && switchToNextConfigAfterFailure()) return;
+                    tvName.clearAnimation();
+                    showConfigError(msg);
                 });
             }
         }, this);
     }
 
-    private void loadHomeSort(boolean keepCurrentContent) {
-        SourceBean home = ApiConfig.get().getHomeSourceBean();
-        homeSortLoading = keepCurrentContent;
-        if (keepCurrentContent && home != null && home.getName() != null && !home.getName().isEmpty()) {
-            previousHomeName = tvName.getText() == null ? null : tvName.getText().toString();
-            tvName.setText(home.getName());
+    private boolean hasHomeContent(AbsSortXml absXml) {
+        if (absXml == null) return false;
+        if (absXml.classes != null && absXml.classes.sortList != null
+                && !absXml.classes.sortList.isEmpty()) {
+            return true;
         }
-        tvNameAnimation();
-        if (home == null) {
-            loadingSourceKey = null;
-            if (!keepCurrentContent) showLoading();
-            sourceViewModel.getSort(null);
+        if (absXml.videoList != null && !absXml.videoList.isEmpty()) {
+            return true;
+        }
+        return absXml.list != null && absXml.list.videoList != null
+                && !absXml.list.videoList.isEmpty();
+    }
+
+    private void recordCurrentConfigAttempt() {
+        ConfigBean current = ConfigManager.getHomeConfig();
+        if (current == null) {
+            current = ConfigManager.findConfigByUrl(Hawk.get(HawkConfig.API_URL, ""));
+        }
+        if (current != null && current.id != null && !current.id.isEmpty()) {
+            attemptedConfigIds.add(current.id);
+        }
+    }
+
+    private boolean switchToNextConfigAfterFailure() {
+        recordCurrentConfigAttempt();
+        for (ConfigBean candidate : ConfigManager.getEnabledConfigs()) {
+            if (candidate == null || candidate.id == null || candidate.id.isEmpty()
+                    || attemptedConfigIds.contains(candidate.id)) {
+                continue;
+            }
+            attemptedConfigIds.add(candidate.id);
+            ConfigManager.setHomeConfigId(candidate.id);
+            SourceViewModel.clearRuntimeCache();
+            ApiConfig.get().clearLoader();
+            dataInitOk = false;
+            jarInitOk = false;
+            homeSortLoading = false;
+            dismissConfigErrorDialog();
+            LOG.i("首页配置加载失败，自动切换配置：" + candidate.displayName());
+            Toast.makeText(this, "当前源加载失败，切换到：" + candidate.displayName(),
+                    Toast.LENGTH_SHORT).show();
+            mHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    initData();
+                }
+            });
+            return true;
+        }
+        return false;
+    }
+
+    private void showConfigError(final String message) {
+        final String dialogMessage = message == null || message.trim().isEmpty()
+                || "-1".equals(message.trim())
+                ? "所有配置均加载失败，请检查网络或配置地址" : message;
+        mHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (isActivityUnavailable()) return;
+                if (mConfigErrorDialog == null) {
+                    mConfigErrorDialog = new TipDialog(HomeActivity.this, dialogMessage,
+                            "重试", "取消", new TipDialog.OnListener() {
+                        @Override
+                        public void left() {
+                            dismissConfigErrorDialog();
+                            attemptedConfigIds.clear();
+                            dataInitOk = false;
+                            jarInitOk = false;
+                            initData();
+                        }
+
+                        @Override
+                        public void right() {
+                            hideConfigLoading();
+                        }
+
+                        @Override
+                        public void cancel() {
+                            hideConfigLoading();
+                        }
+                    });
+                }
+                if (!mConfigErrorDialog.isShowing()) mConfigErrorDialog.show();
+            }
+        });
+    }
+
+    private void hideConfigLoading() {
+        dismissConfigErrorDialog();
+        dataInitOk = false;
+        jarInitOk = false;
+    }
+
+    private void warmSearchSpidersOnce() {
+        if (searchSpiderWarmStarted) return;
+        searchSpiderWarmStarted = true;
+        ApiConfig.get().warmSearchSpiders();
+    }
+
+    private void loadHomeSort(boolean keepCurrentContent) {
+        startHomeSort(ApiConfig.get().getHomeSourceBean(), keepCurrentContent);
+    }
+
+    private void startHomeSort(SourceBean candidate, boolean keepCurrentContent) {
+        startHomeSort(candidate, keepCurrentContent,
+                android.os.SystemClock.elapsedRealtime() + HOME_LOAD_BUDGET_MS,
+                !keepCurrentContent && !ApiConfig.get().hasSavedHomeSite());
+    }
+
+    private void startHomeSort(SourceBean candidate, boolean keepCurrentContent,
+                               long deadline, boolean allowFallback) {
+        stopHomeRequest();
+        if (isActivityUnavailable()) return;
+        homeSortLoading = keepCurrentContent;
+        final String sourceKey = candidate.getKey();
+        if (sourceKey == null || sourceKey.isEmpty()) {
+            finishHomeFailure(!keepCurrentContent);
             return;
         }
-        loadingSourceKey = home.getKey();
-        if (!keepCurrentContent) {
-            showLoading();
-        }
-        sourceViewModel.getSort(loadingSourceKey);
+        final String version = ApiConfig.get().getHomeConfigVersion();
+        final int mode = Hawk.get(HawkConfig.HOME_REC, HawkConfig.DEFAULT_HOME_REC);
+        final MutableLiveData<AbsSortXml> request = new MutableLiveData<>();
+        homeRequest = request;
+        final long started = android.os.SystemClock.elapsedRealtime();
+        final AbsSortXml[] committed = {null};
+        final AbsSortXml[] cached = {null};
+        homeDeadline = () -> {
+            if (homeRequest != request || !version.equals(ApiConfig.get().getHomeConfigVersion())) return;
+            if (committed[0] != null) stopHomeRequest();
+            else finishHomeFailure(cached[0] == null && !keepCurrentContent);
+        };
+        mHandler.postDelayed(homeDeadline, Math.max(0, deadline - started));
+        request.observe(this, result -> {
+            if (homeRequest != request || isActivityUnavailable()
+                    || !version.equals(ApiConfig.get().getHomeConfigVersion())) return;
+            if (android.os.SystemClock.elapsedRealtime() >= deadline) {
+                homeDeadline.run();
+                return;
+            }
+            if (result == null || !Objects.equals(result.sourceKey, sourceKey)) return;
+            if (result.recommendationUpdate) {
+                if (committed[0] != null && mode == 1) {
+                    UserFragment.updateHomeRecommendations(result.videoList);
+                    HomeSnapshot.save(this, version, sourceKey, mode, committed[0], result.videoList);
+                }
+                return;
+            }
+            if (!hasHomeContent(result)) {
+                if (allowFallback && cached[0] == null) {
+                    for (SourceBean backup : ApiConfig.get().getSourceBeanList()) {
+                        if (!Objects.equals(sourceKey, backup.getKey())
+                                && (backup.getType() == 0 || backup.getType() == 1)) {
+                            startHomeSort(backup, true, deadline, false);
+                            return;
+                        }
+                    }
+                }
+                finishHomeFailure(cached[0] == null && !keepCurrentContent);
+                return;
+            }
+            committed[0] = result;
+            if (mode == 1 && (result.videoList == null || result.videoList.isEmpty())
+                    && cached[0] != null) {
+                result.videoList = cached[0].videoList;
+            }
+            ApiConfig.get().setSourceBean(candidate);
+            renderHome(result);
+            HomeSnapshot.save(this, version, sourceKey, mode, result, result.videoList);
+            tvName.clearAnimation();
+            homeSortLoading = false;
+            if (manualHomeRefresh) {
+                manualHomeRefresh = false;
+                showHomeFeedback("刷新成功");
+            }
+            LOG.i("首页内容已显示，耗时 " + (android.os.SystemClock.elapsedRealtime() - started) + "ms");
+        });
+        HomeSnapshot.read(this, version, sourceKey, mode, snapshot -> {
+            if (homeRequest != request || isActivityUnavailable()
+                    || !version.equals(ApiConfig.get().getHomeConfigVersion())) return;
+            cached[0] = snapshot;
+            if (!keepCurrentContent && snapshot != null) renderHome(snapshot);
+            if (android.os.SystemClock.elapsedRealtime() < deadline) {
+                sourceViewModel.getSort(sourceKey, request, request);
+            }
+        });
     }
 
     private void initViewPager(AbsSortXml absXml) {
@@ -603,10 +717,6 @@ public class HomeActivity extends BaseActivity {
             cancelHomeSortLoading();
             return;
         }
-        if (isLoading()) {
-            refreshEmpty();
-            return;
-        }
         // 如果处于 VOD 删除模式，则退出该模式并刷新界面
         if (HawkConfig.hotVodDelete) {
             HawkConfig.hotVodDelete = false;
@@ -665,29 +775,27 @@ public class HomeActivity extends BaseActivity {
     @Override
     protected void onResume() {
         super.onResume();
-        refreshTopInfoTextSize();
-        mHandler.removeCallbacks(refreshTopInfoTextSizeRunnable);
-        mHandler.postDelayed(refreshTopInfoTextSizeRunnable, 350);
-        mHandler.removeCallbacks(refreshTopLayoutRunnable);
-        mHandler.postDelayed(refreshTopLayoutRunnable, 450);
         mHandler.post(mRunnable);
+    }
+
+    @Override
+    protected void onPostResume() {
+        super.onPostResume();
+        homeResumed = true;
+        reloadChangedConfig();
     }
 
 
     @Override
     protected void onPause() {
-        super.onPause();
-        mHandler.removeCallbacks(refreshTopInfoTextSizeRunnable);
-        mHandler.removeCallbacks(refreshTopLayoutRunnable);
-        mHandler.removeCallbacks(mRunnable);
-    }
-
-    private void refreshTopInfoTextSize() {
-        if (tvName == null || tvDate == null) {
-            return;
+        homeResumed = false;
+        manualHomeRefresh = false;
+        if (homeFeedback != null) {
+            homeFeedback.cancel();
+            homeFeedback = null;
         }
-        tvName.setTextSize(TypedValue.COMPLEX_UNIT_PX, getResources().getDimension(R.dimen.ts_30));
-        tvDate.setTextSize(TypedValue.COMPLEX_UNIT_PX, getResources().getDimension(R.dimen.ts_26));
+        super.onPause();
+        mHandler.removeCallbacks(mRunnable);
     }
 
     @Subscribe(threadMode = ThreadMode.MAIN)
@@ -705,8 +813,17 @@ public class HomeActivity extends BaseActivity {
                 showFilterIcon((int) event.obj);
             }
         } else if (event.type == RefreshEvent.TYPE_HOME_SOURCE_CHANGE) {
-            refreshHome(false);
+            configReloadPending = true;
+            reloadChangedConfig();
         }
+    }
+
+    private void reloadChangedConfig() {
+        if (!configReloadPending || !homeResumed || isActivityUnavailable()) return;
+        configReloadPending = false;
+        manualHomeRefresh = false;
+        SourceViewModel.clearRuntimeCache();
+        refreshHome(true);
     }
 
     private void showFilterIcon(int count) {
@@ -810,6 +927,7 @@ public class HomeActivity extends BaseActivity {
 
     @Override
     protected void onDestroy() {
+        stopHomeRequest();
         dismissHomeDialogs();
         mHandler.removeCallbacksAndMessages(null);
         super.onDestroy();
@@ -851,9 +969,7 @@ public class HomeActivity extends BaseActivity {
             @Override
             public void click(SourceBean value, int pos) {
                 dismissSiteSwitchDialog();
-                previousHomeSource = ApiConfig.get().getHomeSourceBean();
-                ApiConfig.get().setSourceBean(value);
-                refreshHome(false);
+                startHomeSort(value, true);
             }
             @Override
             public String getDisplay(SourceBean val) {
@@ -880,13 +996,7 @@ public class HomeActivity extends BaseActivity {
 
     private void refreshHomeSort() {
         refreshHomeRec = true;
-        if (UserFragment.homeHotVodAdapter != null) {
-            UserFragment.homeHotVodAdapter.setNewData(new ArrayList<Movie.Video>());
-        }
-        SourceBean home = ApiConfig.get().getHomeSourceBean();
-        if (home != null) {
-            SourceViewModel.clearSortCache(home.getKey());
-        }
+        UserFragment.updateHomeRecommendations(new ArrayList<Movie.Video>());
         refreshHome(false);
     }
 
@@ -895,7 +1005,7 @@ public class HomeActivity extends BaseActivity {
         refreshHomeRec = false;
         if (Hawk.get(HawkConfig.HOME_REC, HawkConfig.DEFAULT_HOME_REC) != 1) return;
         if (absXml == null || absXml.videoList == null || UserFragment.homeHotVodAdapter == null) return;
-        UserFragment.homeHotVodAdapter.setNewData(absXml.videoList);
+        UserFragment.updateHomeRecommendations(absXml.videoList);
     }
 
     private void refreshHome(final boolean restart)
@@ -917,16 +1027,24 @@ public class HomeActivity extends BaseActivity {
             loadHomeSort(true);
             return;
         }
-        Intent intent = new Intent(getApplicationContext(), HomeActivity.class);
-        intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
-        Bundle bundle = new Bundle();
-        bundle.putBoolean("useCache", true);
-        intent.putExtras(bundle);
-        HomeActivity.this.startActivity(intent);
+        getIntent().putExtra("useCache", true);
+        recreate();
     }
 
     private boolean isActivityUnavailable() {
         return isFinishing() || (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.JELLY_BEAN_MR1 && isDestroyed());
+    }
+
+    public void retryHomeSource() {
+        if (isActivityUnavailable()) return;
+        if (!dataInitOk || !jarInitOk) {
+            showHomeFeedback("配置尚未就绪，可在设置中检查配置");
+            return;
+        }
+        showHomeFeedback("正在刷新主页");
+        if (manualHomeRefresh) return;
+        manualHomeRefresh = true;
+        loadHomeSort(true);
     }
 
     private void dismissHomeDialogs() {
@@ -952,29 +1070,10 @@ public class HomeActivity extends BaseActivity {
         }
     }
 
-    private void refreshEmpty()
-    {
-        skipNextUpdate=true;
-        showSuccess();
-        cancelHomeSortLoading();
-        clearHomePages();
-        sortAdapter.setNewData(DefaultConfig.adjustSort(ApiConfig.get().getHomeSourceBean().getKey(), new ArrayList<>(), true));
-        initViewPager(null);
-        tvName.clearAnimation();
-    }
-
     private void cancelHomeSortLoading() {
+        stopHomeRequest();
         homeSortLoading = false;
-        loadingSourceKey = null;
         tvName.clearAnimation();
-        if (previousHomeSource != null) {
-            ApiConfig.get().setSourceBean(previousHomeSource);
-        }
-        if (previousHomeName != null && !previousHomeName.isEmpty()) {
-            tvName.setText(previousHomeName);
-        }
-        previousHomeSource = null;
-        previousHomeName = null;
     }
 
     private void tvNameAnimation()

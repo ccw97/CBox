@@ -7,6 +7,7 @@ import android.content.Context;
 import android.content.pm.ActivityInfo;
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.net.Uri;
 import android.net.http.SslError;
 import android.os.Build;
 import android.os.Bundle;
@@ -43,6 +44,12 @@ import androidx.recyclerview.widget.DiffUtil;
 import com.github.catvod.crawler.Spider;
 import com.google.gson.JsonObject;
 import com.github.tvbox.osc.R;
+import com.github.tvbox.osc.finder.PlaybackQuality;
+import com.github.tvbox.osc.finder.PlaybackQualityMonitor;
+import com.github.tvbox.osc.util.ConfigManager;
+import com.github.tvbox.osc.finder.ProbePolicy;
+import com.github.tvbox.osc.finder.QualityStore;
+import com.github.tvbox.osc.finder.TransportScorer;
 import com.github.tvbox.osc.api.ApiConfig;
 import com.github.tvbox.osc.api.DanmakuApi;
 import com.github.tvbox.osc.base.App;
@@ -102,6 +109,7 @@ import org.jetbrains.annotations.NotNull;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
+import org.json.JSONTokener;
 import org.xwalk.core.XWalkJavascriptResult;
 import org.xwalk.core.XWalkResourceClient;
 import org.xwalk.core.XWalkSettings;
@@ -137,6 +145,13 @@ import xyz.doikki.videoplayer.player.VideoView;
 
 public class PlayFragment extends BaseLazyFragment {
     private static final int MSG_PARSE_TIMEOUT = 100;
+    private static final long PARSE_TIMEOUT_MS = 20_000L;
+    private static final String WEB_MEDIA_SCRIPT = "(function(){"
+            + "if(/^video\\//i.test(document.contentType))return location.href;"
+            + "var videos=document.getElementsByTagName('video');"
+            + "for(var i=0;i<videos.length;i++){var v=videos[i];"
+            + "if(v.readyState>=1&&/^https?:\\/\\//i.test(v.currentSrc))return v.currentSrc;}"
+            + "return '';})()";
     private static final int MSG_RESOLVE_PLAY_URL_TIMEOUT = 101;
     private static final int MSG_SWITCH_LINE_PLAY_TIMEOUT = 102;
     private static final long RESOLVE_PLAY_URL_TIMEOUT_MS = 15 * 1000L;
@@ -257,8 +272,8 @@ public class PlayFragment extends BaseLazyFragment {
             public boolean handleMessage(@NonNull Message msg) {
                 switch (msg.what) {
                     case MSG_PARSE_TIMEOUT:
-                        stopParse();
-                        errorWithRetry("嗅探错误", false);
+                        LOG.i("解析播放地址达到总时限");
+                        handleResolvePlayUrlFailed("解析播放地址超时，请换线路重试");
                         break;
                     case MSG_RESOLVE_PLAY_URL_TIMEOUT:
                         handleResolvePlayUrlTimeout();
@@ -303,13 +318,22 @@ public class PlayFragment extends BaseLazyFragment {
             }
         };
         mVideoView.setProgressManager(progressManager);
+        waitIndicator = new com.github.tvbox.osc.player.PlaybackWaitIndicator(mVideoView, mPlayLoadTip);
         mVideoView.addOnStateChangeListener(new VideoView.SimpleOnStateChangeListener() {
             @Override
             public void onPlayStateChanged(int playState) {
+                if (playState == VideoView.STATE_ERROR && sitePlaybackFailure != null) {
+                    sitePlaybackFailure.run();
+                }
+                // S2：采样器自己等首次 PLAYING 起算，起播缓冲单独记账
+                if (mQualityMonitor != null) {
+                    mQualityMonitor.onPlayStateChanged(playState);
+                }
                 if (webPlayUrl != null && isStartedPlayState(playState)) {
                     markPlaybackStarted();
                     hideTipOnUiThread();
                 }
+                if (waitIndicator != null) waitIndicator.state(playState);
                 if (switchingPlayback) {
                     if (playState == VideoView.STATE_PLAYBACK_COMPLETED) {
                         LOG.i("echo-music keep session while resolving next episode");
@@ -956,10 +980,12 @@ public class PlayFragment extends BaseLazyFragment {
     }
 
     void playUrl(String url, HashMap<String, String> headers) {
+        mController.cancelPlaylistRequest();
+        startQualityMonitor(url);
         startSwitchLinePlayTimeout();
         url = attachProxySiteKey(url);
         if(!url.startsWith("data:application"))EventBus.getDefault().post(new RefreshEvent(RefreshEvent.TYPE_REFRESH, url));//更新播放地址
-        if (!Hawk.get(HawkConfig.M3U8_PURIFY, false)) {
+        if (!Hawk.get(HawkConfig.M3U8_PURIFY, HawkConfig.DEFAULT_M3U8_PURIFY)) {
             goPlayUrl(url,headers);
             return;
         }
@@ -974,6 +1000,179 @@ public class PlayFragment extends BaseLazyFragment {
         LOG.i("echo-playM3u8:" + url);
         mController.playM3u8(url,headers);
     }
+    private PlaybackQualityMonitor mQualityMonitor;
+    private com.github.tvbox.osc.player.PlaybackWaitIndicator waitIndicator;
+    /** 采样数据源：全部复用工程已有的播放期接口，不引入新依赖。 */
+    private final PlaybackQualityMonitor.Source mQualitySource =
+            new PlaybackQualityMonitor.Source() {
+                @Override
+                public long tcpSpeedBps() {
+                    return mVideoView != null ? mVideoView.getTcpSpeed() : 0L;
+                }
+
+                @Override
+                public int bufferedPercent() {
+                    return mVideoView != null ? mVideoView.getBufferedPercentage() : 0;
+                }
+
+                @Override
+                public boolean isBuffering() {
+                    return mVideoView != null
+                            && mVideoView.getCurrentPlayState() == VideoView.STATE_BUFFERING;
+                }
+            };
+
+    /** 每次真正开始播放时启动观测窗口；换集先 stop，避免旧窗口给出过期结论。 */
+    private void startQualityMonitor(String url) {
+        if (mQualityMonitor != null) {
+            mQualityMonitor.stop();
+            mQualityMonitor = null;
+        }
+        final Context ctx = getContext();
+        if (ctx == null || !ProbePolicy.enabled(ctx)) return;
+        mQualityMonitor = new PlaybackQualityMonitor(mQualitySource,
+                new PlaybackQualityMonitor.Callback() {
+                    @Override
+                    public void onFinished(PlaybackQuality q) {
+                        onQualityFinished(q);
+                    }
+                }, ProbePolicy.observeMs(ctx), sourceKey, url);
+    }
+
+    private Runnable sitePlaybackSample;
+    private Runnable sitePlaybackFailure;
+
+    private void stopSitePlaybackEvidence() {
+        if (sitePlaybackSample != null && mHandler != null) {
+            mHandler.removeCallbacks(sitePlaybackSample);
+        }
+        sitePlaybackSample = null;
+        sitePlaybackFailure = null;
+    }
+
+    private void startSitePlaybackEvidence() {
+        stopSitePlaybackEvidence();
+        com.github.tvbox.osc.bean.ConfigBean config = ConfigManager.getHomeConfig();
+        Context context = getContext();
+        if (context == null || config == null || mVodInfo == null || TextUtils.isEmpty(sourceKey)
+                || mHandler == null) return;
+        final String activeVersion = ApiConfig.get().getHomeConfigVersion();
+        final String configVersion = com.github.tvbox.osc.finder.SitePlaybackEvidence.sourceVersion(
+                context, config.apiUrl, activeVersion);
+        if (configVersion.isEmpty()) return;
+        final String site = sourceKey;
+        final String id = mVodInfo.id;
+        final String title = mVodInfo.name;
+        final String line = mVodInfo.playFlag;
+        final int episodeIndex = mVodInfo.playIndex;
+        final VodInfo.VodSeries series = getCurrentSeries(line, episodeIndex);
+        final String episode = series == null ? String.valueOf(episodeIndex + 1) : series.name;
+        final long deadline = android.os.SystemClock.elapsedRealtime() + 180000;
+        class Observation implements Runnable {
+            private long firstSample = -1;
+            private long firstPosition;
+            private long seekRevision;
+            private long previousTick = -1;
+            private long watchedMs;
+            private long bufferingMs;
+            private boolean previousBuffering;
+            private boolean recorded;
+
+            private boolean current() {
+                return mVideoView != null && mVodInfo != null && site.equals(sourceKey)
+                        && TextUtils.equals(id, mVodInfo.id) && TextUtils.equals(line, mVodInfo.playFlag)
+                        && episodeIndex == mVodInfo.playIndex
+                        && activeVersion.equals(ApiConfig.get().getHomeConfigVersion());
+            }
+
+            private String playerName() {
+                Object player = mVideoView.getMediaPlayer();
+                if (player instanceof xyz.doikki.videoplayer.exo.ExoMediaPlayer) return "Exo";
+                if (player instanceof xyz.doikki.videoplayer.ijk.IjkPlayer) return "IJK";
+                return "系统播放器";
+            }
+
+            void failure() {
+                Context context = getContext();
+                if (context != null && current() && isResumed()) {
+                    android.net.ConnectivityManager manager = (android.net.ConnectivityManager)
+                            context.getSystemService(Context.CONNECTIVITY_SERVICE);
+                    android.net.NetworkInfo network = manager == null ? null : manager.getActiveNetworkInfo();
+                    if (network != null && network.isConnected()) {
+                        com.github.tvbox.osc.finder.SitePlaybackEvidence.recordObservation(context,
+                                configVersion, site, id + "\n" + episode, playerName(), watchedMs,
+                                bufferingMs, true);
+                    }
+                }
+                stopSitePlaybackEvidence();
+            }
+
+            @Override
+            public void run() {
+                long now = android.os.SystemClock.elapsedRealtime();
+                if (now >= deadline || !current()) {
+                    stopSitePlaybackEvidence();
+                    return;
+                }
+                long revision = mVideoView.getPlaybackSeekRevision();
+                boolean buffering = mVideoView.getCurrentPlayState() == VideoView.STATE_BUFFERING;
+                boolean playing = !buffering && mVideoView.isPlaying();
+                boolean eligible = isResumed() && mVideoView.hasVideoFirstFrame()
+                        && (playing || (recorded && buffering));
+                long position = playing ? mVideoView.getCurrentPosition() : firstPosition;
+                if (!eligible || revision != seekRevision || (playing && position < firstPosition)
+                        || (previousTick >= 0 && now - previousTick > 2500)) {
+                    firstSample = -1;
+                    previousTick = -1;
+                    watchedMs = 0;
+                    bufferingMs = 0;
+                    seekRevision = revision;
+                }
+                if (eligible) {
+                    if (firstSample < 0 && playing) {
+                        firstSample = now;
+                        firstPosition = position;
+                    }
+                    if (previousTick >= 0 && firstSample >= 0) {
+                        long elapsed = now - previousTick;
+                        watchedMs += elapsed;
+                        if (previousBuffering || buffering) bufferingMs += elapsed;
+                    }
+                    previousTick = now;
+                    previousBuffering = buffering;
+                    Context context = getContext();
+                    if (!recorded && context != null && playing && firstSample >= 0
+                            && com.github.tvbox.osc.finder.SitePlaybackEvidence.confirmsPlayback(
+                            firstSample, firstPosition, seekRevision, now, position, revision)) {
+                        com.github.tvbox.osc.finder.SitePlaybackEvidence.record(context, configVersion,
+                                site, title, line, episode, playerName());
+                        recorded = true;
+                    }
+                    if (recorded && playing && watchedMs >= 60000 && context != null
+                            && position - firstPosition >= 1000) {
+                        com.github.tvbox.osc.finder.SitePlaybackEvidence.recordObservation(context,
+                                configVersion, site, id + "\n" + episode, playerName(), watchedMs,
+                                bufferingMs, false);
+                        return;
+                    }
+                }
+                mHandler.postDelayed(this, 1000);
+            }
+        }
+        Observation observation = new Observation();
+        sitePlaybackSample = observation;
+        sitePlaybackFailure = observation::failure;
+        mHandler.postDelayed(sitePlaybackSample, 1000);
+    }
+
+    private void onQualityFinished(PlaybackQuality q) {
+        Context ctx = getContext();
+        if (ctx == null || q == null) return;
+        LOG.i("播放期实测: " + q.grade + " | " + q.userFacing().replace('\n', ' '));
+        QualityStore.appendPlayback(ctx, q);
+
+    }
+
     public void goPlayUrl(String url, HashMap<String, String> headers) {
         LOG.i("echo-goPlayUrl:" + url);
         if (TextUtils.isEmpty(url)) {
@@ -1031,6 +1230,7 @@ public class PlayFragment extends BaseLazyFragment {
                         } else {
                             mVideoView.setUrl(url);
                         }
+                        startSitePlaybackEvidence();
                         startSwitchLinePlayTimeout();
                         if (reusePlayer) {
                             mVideoView.skipPositionWhenPlay((int) playTimeoutBasePosition);
@@ -1553,8 +1753,15 @@ public class PlayFragment extends BaseLazyFragment {
 
     @Override
     public void onDestroyView() {
+        if (waitIndicator != null) waitIndicator.stop();
+        stopSitePlaybackEvidence();
         audioPlayback = false;
         switchingPlayback = false;
+        // S2：页面销毁时取消采样，避免 Handler 持有 Fragment 或给出过期结论
+        if (mQualityMonitor != null) {
+            mQualityMonitor.stop();
+            mQualityMonitor = null;
+        }
         MusicPlaybackService.stop(getContext(), this);
         if (sourceViewModel != null && playResultObserver != null) {
             sourceViewModel.playResult.removeObserver(playResultObserver);
@@ -1623,16 +1830,25 @@ public class PlayFragment extends BaseLazyFragment {
         if (episodes == null || episodes.isEmpty()) return;
         final int episodeCount = episodes.size();
         final int currentPosition = Math.max(0, Math.min(mVodInfo.playIndex, episodeCount - 1));
-        // 当前集及前后各最多 60 集，不受集数分组限制。
-        final int startPosition = Math.max(0, currentPosition - 60);
-        final int endPosition = Math.min(episodeCount, currentPosition + 61);
-        final List<VodInfo.VodSeries> dialogEpisodes = new ArrayList<>(episodes.subList(startPosition, endPosition));
-        final int selectedPosition = currentPosition - startPosition;
+        final int groupStart;
+        final List<VodInfo.VodSeries> dialogEpisodes;
+        final int selectedPosition;
+        if (episodeCount > 200) {
+            int groupCount = episodeCount <= 400 ? 60 : 120;
+            groupStart = (currentPosition / groupCount) * groupCount;
+            int groupEnd = Math.min(groupStart + groupCount, episodeCount);
+            dialogEpisodes = new ArrayList<>(episodes.subList(groupStart, groupEnd));
+            selectedPosition = currentPosition - groupStart;
+        } else {
+            groupStart = 0;
+            dialogEpisodes = episodes;
+            selectedPosition = currentPosition;
+        }
         String title = TextUtils.isEmpty(mVodInfo.name) ? "选集" : mVodInfo.name + " 选集";
         EpisodeDialog dialog = new EpisodeDialog(requireContext(), title, dialogEpisodes, selectedPosition, new EpisodeDialog.EpisodeSelectListener() {
             @Override
             public void selectEpisode(int position) {
-                int actualPosition = startPosition + position;
+                int actualPosition = groupStart + position;
                 if (position < 0 || position >= dialogEpisodes.size()
                         || actualPosition >= episodes.size() || actualPosition == mVodInfo.playIndex) return;
                 triedLineFlags.clear();
@@ -1929,6 +2145,7 @@ public class PlayFragment extends BaseLazyFragment {
 
     public void play(boolean reset) {
         if(mVodInfo==null)return;
+        if (waitIndicator != null) waitIndicator.stop();
         boolean reusePlayer = reusePlayerOnSwitch && !releasePlayerOnSwitch;
         reusePlayerOnSwitch = false;
         releasePlayerOnSwitch = false;
@@ -2302,13 +2519,15 @@ public class PlayFragment extends BaseLazyFragment {
     }
 
     void stopParse() {
+        sniffGeneration.incrementAndGet();
+        activeWebSniffGeneration = -1;
         mHandler.removeMessages(MSG_PARSE_TIMEOUT);
         stopLoadWebView(false);
         OkGo.getInstance().cancelTag("play");
         OkGo.getInstance().cancelTag("json_jx");
         if (parseThreadPool != null) {
             try {
-                parseThreadPool.shutdown();
+                parseThreadPool.shutdownNow();
                 parseThreadPool = null;
             } catch (Throwable th) {
                 th.printStackTrace();
@@ -2321,13 +2540,12 @@ public class PlayFragment extends BaseLazyFragment {
     private void doParse(ParseBean pb) {
         stopParse();
         initParseLoadFound();
+        int generation = sniffGeneration.get();
+        mHandler.sendEmptyMessageDelayed(MSG_PARSE_TIMEOUT, PARSE_TIMEOUT_MS);
         if (pb.getType() == 4) {
-            parseMix(pb,true);
+            parseMix(pb, true, generation);
         }
         else if (pb.getType() == 0) {
-            setTip("正在嗅探播放地址", true, false);
-            mHandler.removeMessages(MSG_PARSE_TIMEOUT);
-            mHandler.sendEmptyMessageDelayed(MSG_PARSE_TIMEOUT, 20 * 1000);
             if(pb.getExt()!=null){
                 // 解析ext
                 try {
@@ -2348,7 +2566,7 @@ public class PlayFragment extends BaseLazyFragment {
                     e.printStackTrace();
                 }
             }
-            loadWebView(pb.getUrl() + webUrl);
+            loadWebView(pb.getUrl() + webUrl, generation);
 
         } else if (pb.getType() == 1) { // json 解析
             setTip("正在解析播放地址", true, false);
@@ -2380,6 +2598,7 @@ public class PlayFragment extends BaseLazyFragment {
 
                         @Override
                         public void onSuccess(Response<String> response) {
+                            if (!isCurrentParse(generation)) return;
                             String json = response.body();
                             try {
                                 JSONObject rs = jsonParse(webUrl, json);
@@ -2390,22 +2609,21 @@ public class PlayFragment extends BaseLazyFragment {
                                         webUserAgent = getHeaderValue(headers, "user-agent");
                                         if (webUserAgent != null) webUserAgent = webUserAgent.trim();
                                     }
-                                    loadWebView(DefaultConfig.checkReplaceProxy(rs.getString("url")));
+                                    loadWebView(DefaultConfig.checkReplaceProxy(rs.getString("url")), generation);
                                 } else {
-                                    playUrl(rs.getString("url"), headers);
+                                    finishParse(generation, rs.getString("url"), headers);
                                 }
                             } catch (Throwable e) {
                                 e.printStackTrace();
-                                errorWithRetry("解析错误", false);
-//                                setTip("解析错误", false, true);
+                                handleResolvePlayUrlFailed("解析播放地址失败，请换线路重试");
                             }
                         }
 
                         @Override
                         public void onError(Response<String> response) {
-                            super.onError(response);
-                            errorWithRetry("解析错误", false);
-//                            setTip("解析错误", false, true);
+                            if (isCurrentParse(generation)) {
+                                handleResolvePlayUrlFailed("解析播放地址失败，请换线路重试");
+                            }
                         }
                     });
         } else if (pb.getType() == 2) { // json 扩展
@@ -2417,45 +2635,23 @@ public class PlayFragment extends BaseLazyFragment {
                     jxs.put(p.getName(), p.mixUrl());
                 }
             }
+            String input = webUrl;
             parseThreadPool.execute(new Runnable() {
                 @Override
                 public void run() {
-                    JSONObject rs = ApiConfig.get().jsonExt(pb.getUrl(), jxs, webUrl);
-                    if (rs == null || !rs.has("url") || rs.optString("url").isEmpty()) {
-//                        errorWithRetry("解析错误", false);
-                        setTip("解析错误", false, true);
-                    } else {
-                        HashMap<String, String> headers = getHeaders(rs);
-                        if (rs.has("jxFrom")) {
-                            if(!isAdded())return;
-                            requireActivity().runOnUiThread(new Runnable() {
-                                @Override
-                                public void run() {
-                                    Toast.makeText(mContext, "解析来自:" + rs.optString("jxFrom"), Toast.LENGTH_SHORT).show();
-                                }
-                            });
-                        }
-                        boolean parseWV = rs.optInt("parse", 0) == 1;
-                        if (parseWV) {
-                            String wvUrl = DefaultConfig.checkReplaceProxy(rs.optString("url", ""));
-                            loadUrl(wvUrl);
-                        } else {
-                            playUrl(rs.optString("url", ""), headers);
-                        }
-                    }
+                    JSONObject rs = ApiConfig.get().jsonExt(pb.getUrl(), jxs, input);
+                    mHandler.post(() -> applyParseResult(generation, rs, false));
                 }
             });
         } else if (pb.getType() == 3) { // json 聚合
-             parseMix(pb,false);
+             parseMix(pb, false, generation);
         }
     }
 
-    private void parseMix(ParseBean pb,boolean isSuper)
-    {
+    private void parseMix(ParseBean pb, boolean isSuper, int generation) {
         setTip("正在解析播放地址", true, false);
         parseThreadPool = Executors.newSingleThreadExecutor();
         LinkedHashMap<String, HashMap<String, String>> jxs = new LinkedHashMap<>();
-        LinkedHashMap<String, String> json_jxs = new LinkedHashMap<>();
         String extendName = "";
         for (ParseBean p : ApiConfig.get().getParseBeanList()) {
             HashMap<String, String> data = new HashMap<String, String>();
@@ -2467,95 +2663,53 @@ public class PlayFragment extends BaseLazyFragment {
             data.put("ext", p.getExt());
             jxs.put(p.getName(), data);
 
-            if (p.getType() == 1) {
-                json_jxs.put(p.getName(), p.mixUrl());
-            }
         }
         String finalExtendName = extendName;
-        parseThreadPool.execute(new Runnable() {
-            @Override
-            public void run() {
-                if(isSuper){
-                    //并发执行 嗅探和json
-                    JSONObject rs = SuperParse.parse(jxs, parseFlag+"123", webUrl);
-                    if (!rs.has("url") || rs.optString("url").isEmpty()) {
-                        setTip("解析错误", false, true);
-                    } else {
-                        if (rs.has("parse") && rs.optInt("parse", 0) == 1) {
-                            if (rs.has("ua")) {
-                                webUserAgent = rs.optString("ua").trim();
-                            }
-                            setTip("超级解析中", true, false);
-
-                            if(!isAdded())return;
-                            requireActivity().runOnUiThread(new Runnable() {
-                                @Override
-                                public void run() {
-                                    String mixParseUrl = DefaultConfig.checkReplaceProxy(rs.optString("url", ""));
-                                    stopParse();
-                                    mHandler.removeMessages(MSG_PARSE_TIMEOUT);
-                                    mHandler.sendEmptyMessageDelayed(MSG_PARSE_TIMEOUT, 20 * 1000);
-                                    loadWebView(mixParseUrl);
-                                }
-                            });
-                            parseThreadPool.execute(new Runnable() {
-                                @Override
-                                public void run() {
-                                    JSONObject res = SuperParse.doJsonJx(webUrl);
-                                    rsJsonJX(res, true);
-                                }
-                            });
-                        } else {
-                            rsJsonJX(rs,false);
-                        }
-                    }
-                }else {
-                    JSONObject rs = ApiConfig.get().jsonExtMix(parseFlag + "111", pb.getUrl(), finalExtendName, jxs, webUrl);
-                    if (rs == null || !rs.has("url") || rs.optString("url").isEmpty()) {
-//                        errorWithRetry("解析错误", false);
-                        setTip("解析错误", false, true);
-                    } else {
-                        if (rs.has("parse") && rs.optInt("parse", 0) == 1) {
-                            if (rs.has("ua")) {
-                                webUserAgent = rs.optString("ua").trim();
-                            }
-                            if(!isAdded())return;
-                            requireActivity().runOnUiThread(new Runnable() {
-                                @Override
-                                public void run() {
-                                    String mixParseUrl = DefaultConfig.checkReplaceProxy(rs.optString("url", ""));
-                                    stopParse();
-                                    setTip("正在嗅探播放地址", true, false);
-                                    mHandler.removeMessages(MSG_PARSE_TIMEOUT);
-                                    mHandler.sendEmptyMessageDelayed(MSG_PARSE_TIMEOUT, 20 * 1000);
-                                    loadWebView(mixParseUrl);
-                                }
-                            });
-                        } else {
-                            rsJsonJX(rs,false);
-                        }
-                    }
-                }
+        String input = webUrl;
+        String flag = parseFlag;
+        parseThreadPool.execute(() -> {
+            JSONObject result = isSuper ? SuperParse.parse(jxs, flag + "123", input)
+                    : ApiConfig.get().jsonExtMix(flag + "111", pb.getUrl(), finalExtendName, jxs, input);
+            mHandler.post(() -> applyParseResult(generation, result, false));
+            if (isSuper && result != null && !TextUtils.isEmpty(result.optString("url"))
+                    && result.optInt("parse", 0) == 1 && !Thread.currentThread().isInterrupted()) {
+                JSONObject jsonResult = SuperParse.doJsonJx(input);
+                mHandler.post(() -> applyParseResult(generation, jsonResult, true));
             }
         });
     }
 
-    private void rsJsonJX(JSONObject rs,boolean isSuper){
-        if(isSuper){
-            if(rs==null || !rs.has("url"))return;
-            stopLoadWebView(false);
+    private boolean isCurrentParse(int generation) {
+        return generation == sniffGeneration.get() && isAdded()
+                && mHandler.hasMessages(MSG_PARSE_TIMEOUT);
+    }
+
+    private void applyParseResult(int generation, JSONObject result, boolean parallel) {
+        if (!isCurrentParse(generation)) return;
+        String url = result == null ? "" : result.optString("url");
+        if (TextUtils.isEmpty(url)) {
+            if (!parallel) handleResolvePlayUrlFailed("解析播放地址失败，请换线路重试");
+            return;
         }
-        HashMap<String, String> headers = getHeaders(rs);
-        if (rs.has("jxFrom")) {
-            if(!isAdded())return;
-            requireActivity().runOnUiThread(new Runnable() {
-                @Override
-                public void run() {
-                    Toast.makeText(mContext, "解析来自:" + rs.optString("jxFrom"), Toast.LENGTH_SHORT).show();
-                }
-            });
+        HashMap<String, String> headers = getHeaders(result);
+        if (result.has("jxFrom")) {
+            Toast.makeText(mContext, "解析来自:" + result.optString("jxFrom"), Toast.LENGTH_SHORT).show();
         }
-        playUrl(rs.optString("url", ""), headers);
+        if (!parallel && result.optInt("parse", 0) == 1) {
+            if (headers != null) webHeaderMap = headers;
+            String userAgent = result.optString("ua", getHeaderValue(headers, "user-agent"));
+            if (!TextUtils.isEmpty(userAgent)) webUserAgent = userAgent.trim();
+            loadWebView(DefaultConfig.checkReplaceProxy(url), generation);
+        } else {
+            finishParse(generation, url, headers);
+        }
+    }
+
+    private void finishParse(int generation, String url, HashMap<String, String> headers) {
+        if (!isCurrentParse(generation)) return;
+        stopParse();
+        setTip("正在加载视频", true, false);
+        playUrl(url, headers);
     }
     public MyVideoView getPlayer() {
         return mVideoView;
@@ -2599,43 +2753,66 @@ public class PlayFragment extends BaseLazyFragment {
     // webview
     private XWalkView mXwalkWebView;
     private WebView mSysWebView;
-    private final Map<String, Boolean> loadedUrls = new HashMap<>();
+    private final AtomicInteger sniffGeneration = new AtomicInteger();
+    private volatile int activeWebSniffGeneration = -1;
     private LinkedList<String> loadFoundVideoUrls = new LinkedList<>();
     private HashMap<String, HashMap<String, String>> loadFoundVideoUrlsHeader = new HashMap<>();
     private final AtomicInteger loadFoundCount = new AtomicInteger(0);
 
-    void loadWebView(String url) {
+    private void loadWebView(String url, int generation) {
+        mHandler.post(() -> {
+            if (!isCurrentParse(generation)) return;
+            try {
+                activeWebSniffGeneration = generation;
+                setTip("正在嗅探播放地址", true, false);
+                prepareSniffView(url, generation);
+            } catch (RuntimeException | LinkageError error) {
+                failSniffView(error);
+            }
+        });
+    }
+
+    private void prepareSniffView(String url, int generation) {
         if (mSysWebView == null && mXwalkWebView == null) {
             boolean useSystemWebView = Hawk.get(HawkConfig.PARSE_WEBVIEW, true);
             if (!useSystemWebView) {
                 XWalkUtils.tryUseXWalk(mContext, new XWalkUtils.XWalkState() {
                     @Override
                     public void success() {
-                        initWebView(false);
-                        loadUrl(url);
+                        useSniffView(url, generation, false);
                     }
 
                     @Override
                     public void fail() {
                         Toast.makeText(mContext, "XWalkView不兼容，已替换为系统自带WebView", Toast.LENGTH_SHORT).show();
-                        initWebView(true);
-                        loadUrl(url);
+                        useSniffView(url, generation, true);
                     }
 
                     @Override
                     public void ignore() {
                         Toast.makeText(mContext, "XWalkView运行组件未下载，已替换为系统自带WebView", Toast.LENGTH_SHORT).show();
-                        initWebView(true);
-                        loadUrl(url);
+                        useSniffView(url, generation, true);
                     }
                 });
             } else {
                 initWebView(true);
-                loadUrl(url);
+                loadSniffUrl(url);
             }
         } else {
-            loadUrl(url);
+            loadSniffUrl(url);
         }
+    }
+
+    private void useSniffView(String url, int generation, boolean system) {
+        mHandler.post(() -> {
+            if (!isCurrentParse(generation)) return;
+            try {
+                initWebView(system);
+                loadSniffUrl(url);
+            } catch (RuntimeException | LinkageError error) {
+                failSniffView(error);
+            }
+        });
     }
 
     void initWebView(boolean useSystemWebView) {
@@ -2648,37 +2825,141 @@ public class PlayFragment extends BaseLazyFragment {
         }
     }
 
-    void loadUrl(String url) {
-        if(!isAdded())return;
-        requireActivity().runOnUiThread(new Runnable() {
-            @Override
-            public void run() {
-                if (mXwalkWebView != null) {
-                    mXwalkWebView.stopLoading();
-                    if(webUserAgent != null) {
-                        mXwalkWebView.getSettings().setUserAgentString(webUserAgent);
-                    }
-                    //mXwalkWebView.clearCache(true);
-                    if(webHeaderMap != null){
-                        mXwalkWebView.loadUrl(url,webHeaderMap);
-                    }else {
-                        mXwalkWebView.loadUrl(url);
-                    }
-                }
-                if (mSysWebView != null) {
-                    mSysWebView.stopLoading();
-                    if(webUserAgent != null) {
-                        mSysWebView.getSettings().setUserAgentString(webUserAgent);
-                    }
-                    //mSysWebView.clearCache(true);
-                    if(webHeaderMap != null){
-                        mSysWebView.loadUrl(url,webHeaderMap);
-                    }else {
-                        mSysWebView.loadUrl(url);
-                    }
+    private void loadSniffUrl(String url) {
+        if (mXwalkWebView != null) {
+            mXwalkWebView.stopLoading();
+            mXwalkWebView.getSettings().setUserAgentString(webUserAgent);
+            if (webHeaderMap != null) mXwalkWebView.loadUrl(url, webHeaderMap);
+            else mXwalkWebView.loadUrl(url);
+        }
+        if (mSysWebView != null) {
+            mSysWebView.stopLoading();
+            mSysWebView.getSettings().setUserAgentString(webUserAgent);
+            if (webHeaderMap != null) mSysWebView.loadUrl(url, webHeaderMap);
+            else mSysWebView.loadUrl(url);
+        }
+    }
+
+    private void checkWebMedia(WebView systemView, XWalkView xwalkView, String pageUrl,
+                               int generation, int checksRemaining) {
+        if (!isCurrentParse(generation) || generation != activeWebSniffGeneration) return;
+        if (systemView != null ? systemView != mSysWebView || !TextUtils.equals(pageUrl, systemView.getUrl())
+                : xwalkView != mXwalkWebView || !TextUtils.equals(pageUrl, xwalkView.getUrl())) return;
+        ValueCallback<String> onMedia = result -> {
+            if (!isCurrentParse(generation)) return;
+            String mediaUrl = "";
+            if (!TextUtils.isEmpty(result)) {
+                try {
+                    Object decoded = new JSONTokener(result).nextValue();
+                    if (decoded instanceof String) mediaUrl = (String) decoded;
+                } catch (JSONException ignored) {
                 }
             }
+            Uri media = Uri.parse(mediaUrl);
+            if (("http".equalsIgnoreCase(media.getScheme()) || "https".equalsIgnoreCase(media.getScheme()))
+                    && !TextUtils.isEmpty(media.getHost()) && !AdBlocker.isAd(mediaUrl)
+                    && !VideoParseRuler.isFilter(webUrl, mediaUrl)) {
+                Uri page = Uri.parse(pageUrl);
+                boolean sameOrigin = media.getScheme().equalsIgnoreCase(page.getScheme())
+                        && media.getHost().equalsIgnoreCase(page.getHost()) && media.getPort() == page.getPort();
+                HashMap<String, String> headers = sameOrigin && webHeaderMap != null
+                        ? new HashMap<>(webHeaderMap) : new HashMap<>();
+                if (getHeaderValue(headers, "User-Agent") == null) {
+                    headers.put("User-Agent", systemView != null ? systemView.getSettings().getUserAgentString()
+                            : xwalkView.getSettings().getUserAgentString());
+                }
+                if (sameOrigin && !TextUtils.equals(pageUrl, mediaUrl) && getHeaderValue(headers, "Referer") == null) {
+                    headers.put("Referer", pageUrl);
+                }
+                LOG.i("嗅探已识别 WebView 的视频资源");
+                finishSniff(generation, mediaUrl, headers);
+            } else if (checksRemaining > 1) {
+                mHandler.postDelayed(() -> checkWebMedia(systemView, xwalkView, pageUrl,
+                        generation, checksRemaining - 1), 500L);
+            }
+        };
+        try {
+            if (systemView != null) systemView.evaluateJavascript(WEB_MEDIA_SCRIPT, onMedia);
+            else xwalkView.evaluateJavascript(WEB_MEDIA_SCRIPT, onMedia);
+        } catch (RuntimeException | LinkageError error) {
+            failSniffView(error);
+        }
+    }
+
+    private void finishSniff(int generation, String url, HashMap<String, String> headers) {
+        if (!isCurrentParse(generation)) return;
+        try {
+            String cookie = CookieManager.getInstance().getCookie(url);
+            if (!TextUtils.isEmpty(cookie) && getHeaderValue(headers, "Cookie") == null) {
+                headers.put("Cookie", cookie);
+            }
+        } catch (RuntimeException error) {
+            LOG.w("嗅探读取媒体 Cookie 失败");
+        }
+        finishParse(generation, url, headers);
+    }
+
+    private boolean queueSniffedVideo(int generation, String url, HashMap<String, String> headers) {
+        if (generation < 0 || !checkVideoFormat(url)) return false;
+        mHandler.post(() -> {
+            if (!isCurrentParse(generation)) return;
+            loadFoundVideoUrls.add(url);
+            loadFoundVideoUrlsHeader.put(url, headers);
+            if (loadFoundCount.incrementAndGet() == 1) {
+                mHandler.post(() -> {
+                    if (!isCurrentParse(generation)) return;
+                    String candidate = loadFoundVideoUrls.poll();
+                    LOG.i("嗅探已识别视频请求");
+                    finishSniff(generation, candidate, loadFoundVideoUrlsHeader.get(candidate));
+                });
+            }
         });
+        return true;
+    }
+
+    private HashMap<String, String> getSniffRequestHeaders(Map<String, String> requestHeaders) {
+        HashMap<String, String> headers = new HashMap<>();
+        if (requestHeaders != null) {
+            for (Map.Entry<String, String> entry : requestHeaders.entrySet()) {
+                String key = entry.getKey();
+                if ("User-Agent".equalsIgnoreCase(key) || "Referer".equalsIgnoreCase(key)
+                        || "Origin".equalsIgnoreCase(key)) {
+                    headers.put(key, entry.getValue());
+                }
+            }
+        }
+        return headers;
+    }
+
+    private void failSniffView(Throwable error) {
+        LOG.e("嗅探 WebView 异常", error);
+        WebView failed = mSysWebView;
+        mSysWebView = null;
+        if (failed != null) destroySniffView(failed);
+        XWalkView xwalk = mXwalkWebView;
+        mXwalkWebView = null;
+        if (xwalk != null) {
+            try {
+                if (xwalk.getParent() instanceof ViewGroup) {
+                    ((ViewGroup) xwalk.getParent()).removeView(xwalk);
+                }
+                xwalk.onDestroy();
+            } catch (RuntimeException | LinkageError destroyError) {
+                LOG.e("释放嗅探 XWalk 失败", destroyError);
+            }
+        }
+        handleResolvePlayUrlFailed("嗅探播放地址失败，请换线路重试");
+    }
+
+    private void destroySniffView(WebView view) {
+        if (view.getParent() instanceof ViewGroup) {
+            ((ViewGroup) view.getParent()).removeView(view);
+        }
+        try {
+            view.destroy();
+        } catch (RuntimeException | LinkageError error) {
+            LOG.e("释放嗅探 WebView 失败", error);
+        }
     }
 
     void stopLoadWebView(boolean destroy) {
@@ -2824,22 +3105,41 @@ public class PlayFragment extends BaseLazyFragment {
 
             @Override
             public boolean onJsAlert(WebView view, String url, String message, JsResult result) {
+                result.confirm();
                 return true;
             }
 
             @Override
             public boolean onJsConfirm(WebView view, String url, String message, JsResult result) {
+                result.cancel();
                 return true;
             }
 
             @Override
             public boolean onJsPrompt(WebView view, String url, String message, String defaultValue, JsPromptResult result) {
+                result.cancel();
                 return true;
             }
         });
-        SysWebClient mSysWebClient = new SysWebClient();
+        SysWebClient mSysWebClient = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? new RecoverableSysWebClient() : new SysWebClient();
         webView.setWebViewClient(mSysWebClient);
         webView.setBackgroundColor(Color.BLACK);
+    }
+
+    @TargetApi(Build.VERSION_CODES.O)
+    private final class RecoverableSysWebClient extends SysWebClient {
+        @Override
+        public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+            boolean current = view == mSysWebView;
+            if (current) mSysWebView = null;
+            destroySniffView(view);
+            if (current && isCurrentParse(activeWebSniffGeneration)) {
+                LOG.i("嗅探 WebView 渲染进程退出，didCrash=" + detail.didCrash());
+                handleResolvePlayUrlFailed("嗅探组件已退出，请换线路重试");
+            }
+            return true;
+        }
     }
 
     private class SysWebClient extends WebViewClient {
@@ -2869,12 +3169,20 @@ public class PlayFragment extends BaseLazyFragment {
         public void onPageFinished(WebView view, String url) {
             super.onPageFinished(view, url);
             LOG.i("echo-onPageFinished url:" + url);
-            if(!url.equals("about:blank")){
-                mController.evaluateScript(sourceBean,url,view,null);
+            int generation = activeWebSniffGeneration;
+            if (view == mSysWebView && isCurrentParse(generation) && !TextUtils.equals(url, "about:blank")) {
+                try {
+                    mController.evaluateScript(sourceBean, url, view, null);
+                    checkWebMedia(view, null, url, generation, 8);
+                } catch (RuntimeException | LinkageError error) {
+                    failSniffView(error);
+                }
             }
         }
 
         WebResourceResponse checkIsVideo(String url, HashMap<String, String> headers) {
+            int generation = activeWebSniffGeneration;
+            if (generation < 0) return null;
             if (url.endsWith("/favicon.ico")) {
                 if (url.startsWith("http://127.0.0.1")) {
                     return new WebResourceResponse("image/x-icon", "UTF-8", null);
@@ -2888,32 +3196,7 @@ public class PlayFragment extends BaseLazyFragment {
                 return null;
             }
 
-            boolean ad;
-            if (!loadedUrls.containsKey(url)) {
-                ad = AdBlocker.isAd(url);
-                loadedUrls.put(url, ad);
-            } else {
-                ad = Boolean.TRUE.equals(loadedUrls.get(url));
-            }
-
-            if (!ad) {
-                if (checkVideoFormat(url)) {
-                    loadFoundVideoUrls.add(url);
-                    loadFoundVideoUrlsHeader.put(url, headers);
-                    LOG.i("echo-loadFoundVideoUrl:" + url );
-                    if (loadFoundCount.incrementAndGet() == 1) {
-                        stopLoadWebView(false);
-                        SuperParse.stopJsonJx();
-                        url = loadFoundVideoUrls.poll();
-                        mHandler.removeMessages(MSG_PARSE_TIMEOUT);
-                        String cookie = CookieManager.getInstance().getCookie(url);
-                        if(!TextUtils.isEmpty(cookie))headers.put("Cookie", " " + cookie);//携带cookie
-                        playUrl(url, headers);
-                    }
-                }
-            }
-
-            return ad || loadFoundCount.get() > 0 ?
+            return AdBlocker.isAd(url) || queueSniffedVideo(generation, url, headers) || loadFoundCount.get() > 0 ?
                     AdBlocker.createEmptyResource() :
                     null;
         }
@@ -2921,8 +3204,7 @@ public class PlayFragment extends BaseLazyFragment {
         @Nullable
         @Override
         public WebResourceResponse shouldInterceptRequest(WebView view, String url) {
-//            WebResourceResponse response = checkIsVideo(url, new HashMap<>());
-            return null;
+            return checkIsVideo(url, new HashMap<>());
         }
 
         @Nullable
@@ -2931,18 +3213,7 @@ public class PlayFragment extends BaseLazyFragment {
         public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
             String url = request.getUrl().toString();
             LOG.i("echo-shouldInterceptRequest url:" + url);
-            HashMap<String, String> webHeaders = new HashMap<>();
-            Map<String, String> hds = request.getRequestHeaders();
-            if (hds != null && hds.keySet().size() > 0) {
-                for (String k : hds.keySet()) {
-                    if (k.equalsIgnoreCase("user-agent")
-                            || k.equalsIgnoreCase("referer")
-                            || k.equalsIgnoreCase("origin")) {
-                        webHeaders.put(k," " + hds.get(k));
-                    }
-                }
-            }
-            return checkIsVideo(url, webHeaders);
+            return checkIsVideo(url, getSniffRequestHeaders(request.getRequestHeaders()));
         }
 
         @Override
@@ -3004,16 +3275,19 @@ public class PlayFragment extends BaseLazyFragment {
 
             @Override
             public boolean onJsAlert(XWalkView view, String url, String message, XWalkJavascriptResult result) {
+                result.confirm();
                 return true;
             }
 
             @Override
             public boolean onJsConfirm(XWalkView view, String url, String message, XWalkJavascriptResult result) {
+                result.cancel();
                 return true;
             }
 
             @Override
             public boolean onJsPrompt(XWalkView view, String url, String message, String defaultValue, XWalkJavascriptResult result) {
+                result.cancel();
                 return true;
             }
         });
@@ -3040,8 +3314,14 @@ public class PlayFragment extends BaseLazyFragment {
         public void onLoadFinished(XWalkView view, String url) {
             super.onLoadFinished(view, url);
             LOG.i("echo-onLoadFinished url:" + url);
-            if(!url.equals("about:blank")){
-                mController.evaluateScript(sourceBean,url,null,view);
+            int generation = activeWebSniffGeneration;
+            if (view == mXwalkWebView && isCurrentParse(generation) && !TextUtils.equals(url, "about:blank")) {
+                try {
+                    mController.evaluateScript(sourceBean, url, null, view);
+                    checkWebMedia(null, view, url, generation, 8);
+                } catch (RuntimeException | LinkageError error) {
+                    failSniffView(error);
+                }
             }
         }
 
@@ -3052,6 +3332,8 @@ public class PlayFragment extends BaseLazyFragment {
 
         @Override
         public XWalkWebResourceResponse shouldInterceptLoadRequest(XWalkView view, XWalkWebResourceRequest request) {
+            int generation = activeWebSniffGeneration;
+            if (generation < 0) return null;
             String url = request.getUrl().toString();
             LOG.i("echo-shouldInterceptLoadRequest url:" + url);
             // suppress favicon requests as we don't display them anywhere
@@ -3068,41 +3350,8 @@ public class PlayFragment extends BaseLazyFragment {
                 return null;
             }
 
-            boolean ad;
-            if (!loadedUrls.containsKey(url)) {
-                ad = AdBlocker.isAd(url);
-                loadedUrls.put(url, ad);
-            } else {
-                ad = Boolean.TRUE.equals(loadedUrls.get(url));
-            }
-            if (!ad ) {
-                if (checkVideoFormat(url)) {
-                    HashMap<String, String> webHeaders = new HashMap<>();
-                    Map<String, String> hds = request.getRequestHeaders();
-                    if (hds != null && hds.keySet().size() > 0) {
-                        for (String k : hds.keySet()) {
-                            if (k.equalsIgnoreCase("user-agent")
-                                    || k.equalsIgnoreCase("referer")
-                                    || k.equalsIgnoreCase("origin")) {
-                                webHeaders.put(k," " + hds.get(k));
-                            }
-                        }
-                    }
-                    loadFoundVideoUrls.add(url);
-                    loadFoundVideoUrlsHeader.put(url, webHeaders);
-                    LOG.i("echo-loadFoundVideoUrl:" + url );
-                    if (loadFoundCount.incrementAndGet() == 1) {
-                        stopLoadWebView(false);
-                        SuperParse.stopJsonJx();
-                        mHandler.removeMessages(MSG_PARSE_TIMEOUT);
-                        url = loadFoundVideoUrls.poll();
-                        String cookie = CookieManager.getInstance().getCookie(url);
-                        if(!TextUtils.isEmpty(cookie))webHeaders.put("Cookie", " " + cookie);//携带cookie
-                        playUrl(url, webHeaders);
-                    }
-                }
-            }
-            return ad || loadFoundCount.get() > 0 ?
+            return AdBlocker.isAd(url) || queueSniffedVideo(generation, url, getSniffRequestHeaders(request.getRequestHeaders()))
+                    || loadFoundCount.get() > 0 ?
                     createXWalkWebResourceResponse("text/plain", "utf-8", new ByteArrayInputStream("".getBytes())) :
                     null;
         }

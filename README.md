@@ -1,38 +1,28 @@
-<<<<<<<<<<<<<<json接口示例>>>>>>>>>>>>>
-# TVBox
+# CBox
 
-=== Source Code - Editing the app default settings ===
+CBox 是面向安卓电视和盒子的播放器，基于 [q215613905/TVBoxOS 的 main 分支](https://github.com/q215613905/TVBoxOS/tree/main)导入源码后二次开发。
 
-    //searchable:搜索开关	        0:关闭 1:启用
-    //filterable:首页可选	        0:否 1:是
-    //playerType:播放器类型	        0:系统 1:IJK 2:EXO
-    //采集接口类型		        0:xml 1:json 3:jar 4:remote
-    //parses解析类型		        0:嗅探,自带播放器 1:解析,返回直链
-    //直播参数说明                   ua:用户自定义ua epg:节目网址 logo:台标网址
-    
-    {
-	"spider": "./your.jar",
-	"wallpaper": "./api/img",
-	"sites": [],
-	"parses": [],
-	"hosts": [
-		"cache.ott.ystenlive.itv.cmvideo.cn=base-v4-free-mghy.e.cdn.chinamobile.com",
-		"cache.ott.bestlive.itv.cmvideo.cn=ip"
-	],
-	"lives": [],
-	"rules": [],
-	"doh": [
-		{
-			"name": "騰訊",
-			"url": "https://doh.pub/dns-query"
-		},
-		{
-			"name": "阿里",
-			"url": "https://dns.alidns.com/dns-query"
-		},
-		{
-			"name": "360",
-			"url": "https://doh.360.cn/dns-query"
-		}
-	]
-    }
+## 新增功能
+
+- **源实验室**。发现和验证订阅，聚合站点，可应用完整结果或按实播表现选源。
+- **聚合搜索与播放**。并行查询配置中的站点，显示进度和超时。支持缓冲状态提示、缓存任务及符合条件的边下边播。
+- **手机遥控与输入**。同一局域网内扫码配对，可用手机浏览器操作方向键、触控板、输入订阅或推送播放地址。
+
+## 使用
+
+1. 安装与设备匹配的 APK。ARM 32 位版最低支持 Android 4.4，ARM 64 位版最低支持 Android 5.0。
+2. 在「设置 → 配置地址」添加你有权使用的源，或在「设置 → 源实验室」扫描后选择「应用此结果」。
+3. 从首页搜索片名，选择站点、线路和集数后播放。
+4. 如需手机遥控，打开首页「推送」，扫码并在电视确认。配对后可返回首页继续操作。
+
+源码构建需要 JDK 17 和 Android SDK 33。可从 Android Studio 构建，或运行以下命令。Windows 使用 `gradlew.bat`。
+
+```sh
+./gradlew :app:assembleJava32Release :app:assembleJava64Release
+```
+
+## 免责声明
+
+本项目仅供学习与技术交流。请在下载后 24 小时内删除所下载的源码、安装包及其副本。使用本项目时，请遵守所在地适用的法律法规及第三方服务条款，尊重知识产权，仅访问你有权使用的内容。
+
+CBox 是播放器，影视内容由第三方站点提供。第三方订阅、站点及播放链接可能变更或失效。本项目按现状提供。上述学习用途和删除提示不影响 [AGPL-3.0](LICENSE) 授予的权利，软件许可和担保条款以该许可证为准。

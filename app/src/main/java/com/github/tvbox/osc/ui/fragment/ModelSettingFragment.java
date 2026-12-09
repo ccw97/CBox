@@ -25,6 +25,10 @@ import com.github.tvbox.osc.base.BaseLazyFragment;
 import com.github.tvbox.osc.bean.IJKCode;
 import com.github.tvbox.osc.bean.SourceBean;
 import com.github.tvbox.osc.event.RefreshEvent;
+import com.github.tvbox.osc.finder.IndexSiteStore;
+import com.github.tvbox.osc.finder.SourceIndex;
+import com.github.tvbox.osc.ui.activity.ConfigManageActivity;
+import com.github.tvbox.osc.ui.activity.IndexSiteManageActivity;
 import com.github.tvbox.osc.ui.activity.LocalFileActivity;
 import com.github.tvbox.osc.ui.activity.SettingActivity;
 import com.github.tvbox.osc.ui.adapter.ApiHistoryDialogAdapter;
@@ -37,6 +41,11 @@ import com.github.tvbox.osc.ui.dialog.DanmuApiDialog;
 import com.github.tvbox.osc.ui.dialog.SearchRemoteTvDialog;
 import com.github.tvbox.osc.ui.dialog.SelectDialog;
 import com.github.tvbox.osc.ui.dialog.XWalkInitDialog;
+import com.github.tvbox.osc.bean.ConfigBean;
+import com.github.tvbox.osc.ui.dialog.TipDialog;
+import com.github.tvbox.osc.util.CachePolicy;
+import com.github.tvbox.osc.util.IjkCacheManager;
+import com.github.tvbox.osc.util.ConfigManager;
 import com.github.tvbox.osc.util.DanmuHelper;
 import com.github.tvbox.osc.util.FastClickCheckUtil;
 import com.github.tvbox.osc.util.FileUtils;
@@ -81,6 +90,7 @@ public class ModelSettingFragment extends BaseLazyFragment {
     private TextView tvRender;
     private TextView tvScale;
     private TextView tvApi;
+    private TextView tvIndexSite;
     private TextView tvApiLine;
     private View llApi;
     private View llApiHistory;
@@ -97,6 +107,7 @@ public class ModelSettingFragment extends BaseLazyFragment {
     private TextView tvAutoSwitchLineText;
     private TextView tvRecStyleText;
     private TextView tvIjkCachePlay;
+    private TextView tvExoCache;
     private TextView tvHomeDefaultShow;
     private ApiDialog apiDialog;
     private boolean selectLocalLive;
@@ -121,7 +132,7 @@ public class ModelSettingFragment extends BaseLazyFragment {
         tvFastSearchText = findViewById(R.id.showFastSearchText);
         tvFastSearchText.setText(Hawk.get(HawkConfig.FAST_SEARCH_MODE, true) ? "开启" : "关闭");
         tvm3u8AdText = findViewById(R.id.m3u8AdText);
-        tvm3u8AdText.setText(Hawk.get(HawkConfig.M3U8_PURIFY, false) ? "开启" : "关闭");
+        tvm3u8AdText.setText(Hawk.get(HawkConfig.M3U8_PURIFY, HawkConfig.DEFAULT_M3U8_PURIFY) ? "开启" : "关闭");
         tvDanmuOpenText = findViewById(R.id.danmuOpenText);
         tvDanmuOpenText.setText(DanmuHelper.isOpen() ? "开启" : "关闭");
         tvDanmuApiText = findViewById(R.id.danmuApiText);
@@ -129,7 +140,8 @@ public class ModelSettingFragment extends BaseLazyFragment {
         tvAutoSwitchLineText = findViewById(R.id.autoSwitchLineText);
         tvAutoSwitchLineText.setText(Hawk.get(HawkConfig.AUTO_SWITCH_LINE, true) ? "开启" : "关闭");
         tvRecStyleText = findViewById(R.id.showRecStyleText);
-        tvRecStyleText.setText(Hawk.get(HawkConfig.HOME_REC_STYLE, false) ? "是" : "否");
+        tvRecStyleText.setText(Hawk.get(HawkConfig.HOME_REC_STYLE,
+                HawkConfig.DEFAULT_HOME_REC_STYLE) ? "是" : "否");
         tvShowPreviewText = findViewById(R.id.showPreviewText);
         tvShowPreviewText.setText(Hawk.get(HawkConfig.SHOW_PREVIEW, true) ? "开启" : "关闭");
         tvDebugOpen = findViewById(R.id.tvDebugOpen);
@@ -142,6 +154,7 @@ public class ModelSettingFragment extends BaseLazyFragment {
         llApiHistory = findViewById(R.id.llApiHistory);
         llApiLine = findViewById(R.id.llApiLine);
         tvApi = findViewById(R.id.tvApi);
+        tvIndexSite = findViewById(R.id.tvIndexSite);
         tvApiLine = findViewById(R.id.tvApiLine);
         tvHomeApi = findViewById(R.id.tvHomeApi);
         tvDns = findViewById(R.id.tvDns);
@@ -150,10 +163,11 @@ public class ModelSettingFragment extends BaseLazyFragment {
         tvHistoryMerge = findViewById(R.id.tvHistoryMerge);
         tvSearchView = findViewById(R.id.tvSearchView);
         tvIjkCachePlay = findViewById(R.id.tvIjkCachePlay);
+        tvExoCache = findViewById(R.id.tvExoCache);
         tvMediaCodec.setText(Hawk.get(HawkConfig.IJK_CODEC, "硬解码"));
         tvDebugOpen.setText(Hawk.get(HawkConfig.DEBUG_OPEN, false) ? "已打开" : "已关闭");
         tvParseWebView.setText(Hawk.get(HawkConfig.PARSE_WEBVIEW, true) ? "系统自带" : "XWalkView");
-        tvApi.setText(Hawk.get(HawkConfig.API_URL, ""));
+        tvApi.setText(getCurrentConfigLabel());
         refreshApiLineText();
 
         tvDns.setText(OkGoHelper.dnsHttpsList.get(Hawk.get(HawkConfig.DOH_URL, 0)));
@@ -166,6 +180,7 @@ public class ModelSettingFragment extends BaseLazyFragment {
         tvPlay.setText(PlayerHelper.getPlayerName(Hawk.get(HawkConfig.PLAY_TYPE, 2)));
         tvRender.setText(PlayerHelper.getRenderName(Hawk.get(HawkConfig.PLAY_RENDER, 0)));
         tvIjkCachePlay.setText(Hawk.get(HawkConfig.IJK_CACHE_PLAY, false) ? "开启" : "关闭");
+        tvExoCache.setText(CachePolicy.exoCacheEnabled(mContext) ? "开启" : "关闭");
         tvHomeDefaultShow = findViewById(R.id.tvHomeText);
         tvHomeDefaultShow.setText(Hawk.get(HawkConfig.DEFAULT_LOAD_LIVE, false) ? "直播" : "点播");
         findViewById(R.id.llDebug).setOnClickListener(new View.OnClickListener() {
@@ -209,6 +224,21 @@ public class ModelSettingFragment extends BaseLazyFragment {
                 FastClickCheckUtil.check(v);
                 AboutDialog dialog = new AboutDialog(mActivity);
                 dialog.show();
+            }
+        });
+        findViewById(R.id.llCheckUpdate).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                FastClickCheckUtil.check(v);
+                com.github.tvbox.osc.update.UpdateManager.checkManually(mActivity);
+            }
+        });
+        findViewById(R.id.llCheckUpdate).setOnLongClickListener(new View.OnLongClickListener() {
+            @Override
+            public boolean onLongClick(View v) {
+                FastClickCheckUtil.check(v);
+                com.github.tvbox.osc.update.UpdateManager.editUpdateUrl(mActivity, null);
+                return true;
             }
         });
         findViewById(R.id.llWp).setOnClickListener(new View.OnClickListener() {
@@ -323,6 +353,24 @@ public class ModelSettingFragment extends BaseLazyFragment {
             @Override
             public void onClick(View v) {
                 FastClickCheckUtil.check(v);
+                // 多配置管理：新增/编辑/启停/设主页源
+                ((BaseActivity) mActivity).jumpActivity(ConfigManageActivity.class);
+            }
+        });
+        findViewById(R.id.llIndexSite).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                FastClickCheckUtil.check(v);
+                ((BaseActivity) mActivity).jumpActivity(IndexSiteManageActivity.class);
+            }
+        });
+        refreshIndexSiteText();
+
+        // 保留旧入口：临时直接换一个地址（不进入多配置列表）
+        findViewById(R.id.llApiQuick).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                FastClickCheckUtil.check(v);
                 apiDialog = new ApiDialog(mActivity);
                 ApiDialog dialog = apiDialog;
                 EventBus.getDefault().register(dialog);
@@ -362,35 +410,35 @@ public class ModelSettingFragment extends BaseLazyFragment {
             @Override
             public void onClick(View v) {
                 ArrayList<String> history = Hawk.get(HawkConfig.API_HISTORY, new ArrayList<String>());
-                if (history.isEmpty())
-                    return;
+                if (history == null) history = new ArrayList<>();
                 String current = Hawk.get(HawkConfig.API_URL, "");
-                int idx = 0;
-                if (history.contains(current))
-                    idx = history.indexOf(current);
+                int idx = history.indexOf(current);
                 ApiHistoryDialog dialog = new ApiHistoryDialog(mActivity);
-                dialog.setTip("历史配置列表");
+                dialog.setTip(history.isEmpty() ? "历史配置列表（暂无记录）" : "历史配置列表");
                 dialog.setAdapter(new ApiHistoryDialogAdapter.SelectDialogInterface() {
                     @Override
                     public void click(String value) {
-                        String oldApi = Hawk.get(HawkConfig.API_URL, "");
                         if (!HistoryHelper.isApiLineHistory(value)) {
                             HistoryHelper.clearApiLineList();
                         }
-                        Hawk.put(HawkConfig.API_URL, value);
-                        Hawk.put(HawkConfig.LIVE_API_URL, value);
-                        HistoryHelper.setLiveApiHistory(value);
-                        tvApi.setText(value);
+                        ConfigBean config = ConfigManager.findConfigByUrl(value);
+                        if (config == null) {
+                            config = new ConfigBean("", value);
+                            ConfigManager.addConfig(config);
+                        } else if (!config.enabled) {
+                            ConfigManager.toggleEnabled(config.id, true);
+                        }
+                        ConfigManager.setHomeConfigId(config.id);
+                        tvApi.setText(config.displayName());
                         refreshApiLineText();
                         dialog.dismiss();
-                        if (!oldApi.equals(value)) {
-                            restartAppAfterConfigChanged();
-                        }
+                        EventBus.getDefault().post(new RefreshEvent(RefreshEvent.TYPE_HOME_SOURCE_CHANGE));
                     }
 
                     @Override
                     public void del(String value, ArrayList<String> data) {
                         Hawk.put(HawkConfig.API_HISTORY, data);
+                        if (data.isEmpty()) dialog.setTip("历史配置列表（暂无记录）");
                     }
                 }, history, idx);
                 dialog.show();
@@ -741,7 +789,7 @@ public class ModelSettingFragment extends BaseLazyFragment {
             @Override
             public void onClick(View v) {
                 FastClickCheckUtil.check(v);
-                boolean is_purify=Hawk.get(HawkConfig.M3U8_PURIFY, false);
+                boolean is_purify=Hawk.get(HawkConfig.M3U8_PURIFY, HawkConfig.DEFAULT_M3U8_PURIFY);
                 Hawk.put(HawkConfig.M3U8_PURIFY, !is_purify);
                 tvm3u8AdText.setText(!is_purify ? "开启" : "关闭");
             }
@@ -783,8 +831,10 @@ public class ModelSettingFragment extends BaseLazyFragment {
             @Override
             public void onClick(View v) {
                 FastClickCheckUtil.check(v);
-                Hawk.put(HawkConfig.HOME_REC_STYLE, !Hawk.get(HawkConfig.HOME_REC_STYLE, false));
-                tvRecStyleText.setText(Hawk.get(HawkConfig.HOME_REC_STYLE, false) ? "是" : "否");
+                boolean homeRecStyle = !Hawk.get(HawkConfig.HOME_REC_STYLE,
+                        HawkConfig.DEFAULT_HOME_REC_STYLE);
+                Hawk.put(HawkConfig.HOME_REC_STYLE, homeRecStyle);
+                tvRecStyleText.setText(homeRecStyle ? "是" : "否");
             }
         });
 
@@ -809,6 +859,7 @@ public class ModelSettingFragment extends BaseLazyFragment {
         });
 
         findViewById(R.id.llIjkCachePlay).setOnClickListener((view -> onClickIjkCachePlay(view)));
+        findViewById(R.id.llExoCache).setOnClickListener((view -> onClickExoCache(view)));
         findViewById(R.id.llClearCache).setOnClickListener((view -> onClickClearCache(view)));
     }
 
@@ -844,6 +895,37 @@ public class ModelSettingFragment extends BaseLazyFragment {
                 restartApp();
             }
         }, 2500);
+    }
+
+    /**
+     * 「配置地址」一栏显示的内容。
+     *
+     * <p>有主页配置时显示它的名字，否则退回当前生效地址。
+     */
+    private String getCurrentConfigLabel() {
+        ConfigBean home = ConfigManager.getHomeConfig();
+        if (home != null) {
+            return home.displayName();
+        }
+        return Hawk.get(HawkConfig.API_URL, "");
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        // 从「配置地址管理」返回后刷新显示
+        if (tvApi != null) {
+            tvApi.setText(getCurrentConfigLabel());
+        }
+        refreshIndexSiteText();
+    }
+
+    private void refreshIndexSiteText() {
+        if (tvIndexSite == null || mContext == null) return;
+        SourceIndex index = SourceIndex.fromAssets(mContext);
+        List<SourceIndex.IndexSite> sites =
+                new IndexSiteStore(mContext).load(index.indexSites());
+        tvIndexSite.setText(IndexSiteStore.summary(sites));
     }
 
     private void refreshApiLineText() {
@@ -910,6 +992,15 @@ public class ModelSettingFragment extends BaseLazyFragment {
         FastClickCheckUtil.check(v);
         Hawk.put(HawkConfig.IJK_CACHE_PLAY, !Hawk.get(HawkConfig.IJK_CACHE_PLAY, false));
         tvIjkCachePlay.setText(Hawk.get(HawkConfig.IJK_CACHE_PLAY, false) ? "开启" : "关闭");
+    }
+
+    /** WP1：切换 Exo 预缓冲，并立即重新注入缓存配置（重新构造 SimpleCache）。 */
+    private void onClickExoCache(View v) {
+        FastClickCheckUtil.check(v);
+        boolean next = !CachePolicy.exoCacheEnabled(mContext);
+        CachePolicy.setExoCacheEnabled(mContext, next);
+        tvExoCache.setText(next ? "开启" : "关闭");
+        PlayerHelper.init();   // 无参重载 → App.getInstance() → configureCache
     }
 
     private void openLocalConfig(boolean live) {
@@ -1059,12 +1150,33 @@ public class ModelSettingFragment extends BaseLazyFragment {
 
     private void onClickClearCache(View v) {
         FastClickCheckUtil.check(v);
+        // ★ WP2：清缓存会抹掉播放缓存与预缓冲分片，必须先二次确认且可取消。
+        new TipDialog(mContext,
+                "将清除配置缓存、爬虫文件与已缓冲视频（含预缓冲分片）。\n\n确认清空？",
+                "确认清空", "取消", new TipDialog.OnListener() {
+                    @Override
+                    public void left() {
+                        doClearCache();
+                    }
+
+                    @Override
+                    public void right() {
+                    }
+
+                    @Override
+                    public void cancel() {
+                    }
+                }).show();
+    }
+
+    private void doClearCache() {
         String cachePath = FileUtils.getCachePath();
         File cacheDir = new File(cachePath);
         new Thread(() -> {
             try {
                 ApiConfig.get().clearSpiderCache();
                 if(cacheDir.exists())FileUtils.cleanDirectory(cacheDir);
+                IjkCacheManager.clearAll(new File(FileUtils.getMediaCachePath()));
                 FileUtils.clearSpiderCacheFiles();
             } catch (Exception e) {
                 e.printStackTrace();

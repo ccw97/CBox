@@ -138,10 +138,6 @@ public class SuperParse {
         return JsonParallel.parse(jsonJx, url);
     }
 
-    public static void stopJsonJx(){
-        JsonParallel.cancelTasks();
-    }
-
     private static String mixUrl(String url, String ext) {
         if (ext.trim().length() > 0) {
             int idx = url.indexOf("?");

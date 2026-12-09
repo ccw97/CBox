@@ -19,6 +19,7 @@ import java.io.OutputStream;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
 
 import dalvik.system.DexClassLoader;
 import okhttp3.Response;
@@ -26,6 +27,7 @@ import okhttp3.Response;
 public class JsLoader {
     private static final ConcurrentHashMap<String, Spider> spiders = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Class<?>> classes = new ConcurrentHashMap<>();
+    private final ReentrantLock initializationLock = new ReentrantLock(true);
     //当前的Js爬虫key
     private volatile String recentKey = "";
 
@@ -36,14 +38,19 @@ public class JsLoader {
         }
     }
 
-    public synchronized void clear() {
-        for (Spider spider : spiders.values()) {
-            spider.cancelByTag();
-            spider.destroy();
+    public void clear() {
+        initializationLock.lock();
+        try {
+            for (Spider spider : spiders.values()) {
+                spider.cancelByTag();
+                spider.destroy();
+            }
+            spiders.clear();
+            classes.clear();
+            recentKey = "";
+        } finally {
+            initializationLock.unlock();
         }
-        spiders.clear();
-        classes.clear();
-        recentKey = "";
     }
 
     public static void stopAll() {
@@ -137,7 +144,21 @@ public class JsLoader {
         return null;
     }
 
-    public synchronized Spider getSpider(String key, String api, String ext, String jar) {
+    public Spider getSpider(String key, String api, String ext, String jar) {
+        try {
+            initializationLock.lockInterruptibly();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return new SpiderNull();
+        }
+        try {
+            return initializeSpider(key, api, ext, jar);
+        } finally {
+            initializationLock.unlock();
+        }
+    }
+
+    private Spider initializeSpider(String key, String api, String ext, String jar) {
         recentKey = key;
         if (spiders.containsKey(key)){
             Log.i("JSLoader", "echo-getSpider cached "+key);

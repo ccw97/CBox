@@ -24,6 +24,8 @@ import com.github.tvbox.osc.bean.LiveSettingItem;
 import com.github.tvbox.osc.bean.ParseBean;
 import com.github.tvbox.osc.bean.ProxyRule;
 import com.github.tvbox.osc.bean.SourceBean;
+import com.github.tvbox.osc.finder.LocalSourceStore;
+import com.github.tvbox.osc.finder.SourceFinder;
 import com.github.tvbox.osc.server.ControlManager;
 import com.github.tvbox.osc.util.AES;
 import com.github.tvbox.osc.util.AdBlocker;
@@ -47,6 +49,7 @@ import com.orhanobut.hawk.Hawk;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -57,9 +60,12 @@ import java.net.URLDecoder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
@@ -73,6 +79,7 @@ import java.util.regex.Pattern;
 public class ApiConfig {
     private static ApiConfig instance;
     private final LinkedHashMap<String, SourceBean> sourceBeanList;
+    private static final Random RANDOM = new Random();
     private SourceBean mHomeSource;
     private ParseBean mDefaultParse;
     private final List<LiveChannelGroup> liveChannelGroupList;
@@ -98,6 +105,7 @@ public class ApiConfig {
     private final ExecutorService configLoadExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService jarLoadExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService danmuSearchExecutor = Executors.newSingleThreadExecutor();
+    private final Set<String> warmedSearchSpiderKeys = new HashSet<>();
 
     private final String userAgent = "okhttp/3.15";
 
@@ -168,7 +176,9 @@ public class ApiConfig {
         TempKey = null;
         String configUrl = "", pk = ";pk;";
         apiUrl=apiUrl.replace("file://", "clan://localhost/");
-        if (apiUrl.contains(pk)) {
+        if (apiUrl.startsWith("assets://") || LocalSourceStore.isLocal(apiUrl)) {
+            configUrl = apiUrl;
+        } else if (apiUrl.contains(pk)) {
             String[] a = apiUrl.split(pk);
             TempKey = a[1];
             if (apiUrl.startsWith("clan")){
@@ -187,14 +197,20 @@ public class ApiConfig {
         }
         return configUrl;
     }
+    public void loadHomeConfig(LoadConfigCallback callback, Activity activity) {
+        configLoadExecutor.execute(() -> loadConfig(true, callback, activity));
+    }
+
     public void loadConfig(boolean useCache, LoadConfigCallback callback, Activity activity) {
         String apiUrl = Hawk.get(HawkConfig.API_URL, "");
         if (apiUrl.isEmpty()) {
             callback.error("-1");
             return;
         }
+        // 内置和本地合并源本身就在设备上，不再额外写一份缓存
+        boolean builtIn = apiUrl.startsWith("assets://") || LocalSourceStore.isLocal(apiUrl);
         File cache = new File(App.getInstance().getFilesDir().getAbsolutePath() + "/" + MD5.encode(apiUrl));
-        if (useCache && cache.exists()) {
+        if (!builtIn && useCache && cache.exists()) {
             try {
                 String json = readConfigFile(cache);
                 if (switchApiCollectionIfNeeded(apiUrl, json)) {
@@ -203,6 +219,7 @@ public class ApiConfig {
                 }
                 clearApiLinesIfUnmatched(apiUrl);
                 parseJson(apiUrl, json);
+                HistoryHelper.setApiHistory(apiUrl);
                 callback.success();
                 return;
             } catch (Throwable th) {
@@ -219,13 +236,14 @@ public class ApiConfig {
                 try {
 //                            LOG.longI("echo-ConfigJson", json);
                     if (switchApiCollectionIfNeeded(apiUrl, json)) {
-                        FileUtils.saveCache(cache,json);
+                        if (!builtIn) FileUtils.saveCache(cache,json);
                         loadConfig(false, callback, activity);
                         return;
                     }
                     clearApiLinesIfUnmatched(apiUrl);
                     parseJson(apiUrl, json);
-                    FileUtils.saveCache(cache,json);
+                    if (!builtIn) FileUtils.saveCache(cache,json);
+                    HistoryHelper.setApiHistory(apiUrl);
                     callback.success();
                 } catch (Throwable th) {
                     th.printStackTrace();
@@ -244,6 +262,7 @@ public class ApiConfig {
                         }
                         clearApiLinesIfUnmatched(apiUrl);
                         parseJson(apiUrl, json);
+                        HistoryHelper.setApiHistory(apiUrl);
                         callback.success();
                         return;
                     } catch (Throwable th) {
@@ -372,23 +391,34 @@ public class ApiConfig {
                 String error = "";
                 okhttp3.Response response = null;
                 try {
-                    okhttp3.Request request = new okhttp3.Request.Builder()
-                            .url(requestUrl)
-                            .header("User-Agent", userAgent)
-                            .build();
-                    okhttp3.OkHttpClient client = OkGoHelper.getDefaultClient();
-                    if (client == null) client = com.github.catvod.net.OkHttp.client();
-                    response = client.newCall(request).execute();
-                    if (!response.isSuccessful()) {
-                        error = "HTTP " + response.code();
-                    } else if (response.body() == null) {
-                        error = "empty body";
-                    } else {
-                        result = FindResult(response.body().string(), configKey);
-                        if (apiUrl.startsWith("clan")) {
-                            result = clanContentFix(clanToAddress(apiUrl), result);
+                    if (requestUrl.startsWith("assets://")) {
+                        result = readAsset(requestUrl.substring("assets://".length()));
+                        if (TextUtils.isEmpty(result)) {
+                            error = "读取内置配置失败";
                         }
-                        result = fixContentPath(apiUrl, result);
+                    } else if (LocalSourceStore.isLocal(requestUrl)) {
+                        result = LocalSourceStore.read(App.getInstance(), requestUrl);
+                        if (TextUtils.isEmpty(result)) {
+                            error = "读取本地配置失败，请在「源实验室」重新扫描或在配置地址管理重新合并";
+                        }
+                    } else {
+                        okhttp3.Request request = new okhttp3.Request.Builder()
+                                .url(requestUrl)
+                                .build();
+                        okhttp3.OkHttpClient client = OkGoHelper.getDefaultClient();
+                        if (client == null) client = com.github.catvod.net.OkHttp.client();
+                        response = client.newCall(request).execute();
+                        if (!response.isSuccessful()) {
+                            error = "HTTP " + response.code();
+                        } else if (response.body() == null) {
+                            error = "empty body";
+                        } else {
+                            result = FindResult(response.body().string(), configKey);
+                            if (apiUrl.startsWith("clan")) {
+                                result = clanContentFix(clanToAddress(apiUrl), result);
+                            }
+                            result = fixContentPath(apiUrl, result);
+                        }
                     }
                 } catch (Throwable th) {
                     error = th.getMessage();
@@ -429,6 +459,35 @@ public class ApiConfig {
                         callback.complete(result);
                     }
                 });
+            }
+        });
+    }
+
+    /** 依次尝试主地址与镜像地址下载 jar；全部失败后把结果交回上层（走原有缓存/重试逻辑）。 */
+    private void downloadJarWithMirrors(final String url, final List<String> mirrors, final boolean isJarInImg,
+                                        final File cache, final JarDownloadCallback callback) {
+        downloadMirrorAttempt(url, mirrors, 0, isJarInImg, cache, callback);
+    }
+
+    private void downloadMirrorAttempt(final String url, final List<String> mirrors, final int index,
+                                       final boolean isJarInImg, final File cache,
+                                       final JarDownloadCallback callback) {
+        final String attempt = index == 0 ? url : mirrors.get(index - 1);
+        if (index > 0) {
+            LOG.i("echo-load jar mirror:" + attempt);
+        }
+        downloadJarAsync(attempt, isJarInImg, cache, new JarDownloadCallback() {
+            @Override
+            public void complete(File file, String error) {
+                if (file != null && file.exists()) {
+                    callback.complete(file, error);
+                    return;
+                }
+                if (index < mirrors.size()) {
+                    downloadMirrorAttempt(url, mirrors, index + 1, isJarInImg, cache, callback);
+                    return;
+                }
+                callback.complete(file, error);
             }
         });
     }
@@ -523,6 +582,27 @@ public class ApiConfig {
         }
     }
 
+    /**
+     * 缓存 jar 加载失败时的降级：删除坏缓存并强制走一次重新下载（useCache=false），
+     * 而非直接报错。重试次数用尽后才回准确的「jar加载失败」文案。
+     *
+     * <p>与下载分支里的 retryLoad 是同一套策略，只是触发点在缓存校验路径。
+     * 文案必须描述真实故障（jar 加载失败），不能再说「md5缓存失效」——
+     * 进入本方法时 md5 已经校验通过，失效是不可能的。
+     */
+    private void failCachedJar(File cache, String spider, LoadConfigCallback callback, int retryCount) {
+        if (retryCount >= LOAD_JAR_MAX_RETRY) {
+            LOG.e("echo---cached jar load failed, retries exhausted: " + cache.getAbsolutePath());
+            callback.error("jar加载失败");
+            return;
+        }
+        if (cache.exists() && !cache.delete()) {
+            LOG.i("echo---delete bad cached jar failed:" + cache.getAbsolutePath());
+        }
+        LOG.i("echo---cached jar load failed, redownload retry:" + (retryCount + 1));
+        loadJar(false, spider, callback, retryCount + 1);
+    }
+
     private void loadJar(boolean useCache, String spider, LoadConfigCallback callback, int retryCount) {
         String[] urls = spider.split(";md5;");
         String jarUrl = urls[0];
@@ -531,24 +611,24 @@ public class ApiConfig {
 
         if (!md5.isEmpty() || useCache) {
             if (cache.exists() && (useCache || MD5.getFileMd5(cache).equalsIgnoreCase(md5))) {
-                if (cache.exists()) {
-                    loadJarAsync(cache, new JarLoadCallback() {
-                        @Override
-                        public void complete(boolean success) {
-                            if (success) {
-                                callback.success();
-                            } else {
-                                callback.error("md5缓存失效");
-                            }
+                /*
+                 * 缓存存在（且 md5 匹配或指定用缓存）时的加载路径。
+                 * ★ 根因修复：原代码把 loadJarAsync 返回 false 一律报成「md5缓存失效」，
+                 *   但这里 md5 已在上面校验通过，真实故障是 jar 本身加载/解析失败
+                 *   （如 JarLoader protected jar 未绑定、DexClassLoader 抛异常）。
+                 *   文案误导用户，且不像下载分支那样删坏缓存重试，导致首次安装命中坏缓存
+                 *   时直接失败。改为：删坏缓存 + 降级重试，耗尽才报准确文案。
+                 */
+                loadJarAsync(cache, new JarLoadCallback() {
+                    @Override
+                    public void complete(boolean success) {
+                        if (success) {
+                            callback.success();
+                        } else {
+                            failCachedJar(cache, spider, callback, retryCount);
                         }
-                    });
-                    return;
-                }
-                if (jarLoader.load(cache.getAbsolutePath())) {
-                    callback.success();
-                } else {
-                    callback.error("md5缓存失效");
-                }
+                    }
+                });
                 return;
             }
         }else {
@@ -578,7 +658,9 @@ public class ApiConfig {
         jarUrl = jarUrl.replace("img+", "");
         LOG.i("echo-load jar start:"+jarUrl);
         final String requestUrl = jarUrl;
-        downloadJarAsync(requestUrl, isJarInImg, cache, new JarDownloadCallback() {
+        // GitHub raw 在部分网络环境不可达：主地址失败时依次尝试 jsDelivr / gitmirror 镜像
+        final List<String> jarMirrors = SourceFinder.mirrorsFor(requestUrl);
+        downloadJarWithMirrors(requestUrl, jarMirrors, isJarInImg, cache, new JarDownloadCallback() {
             private boolean retryLoad(String reason) {
                 if (retryCount >= LOAD_JAR_MAX_RETRY) return false;
                 if (cache.exists() && !cache.delete()) {
@@ -737,7 +819,21 @@ public class ApiConfig {
     }
 
     private static  String jarCache ="true";
+    private volatile String homeConfigVersion = "";
+    private String homeSitePreference = "";
+
+    public String getHomeConfigVersion() {
+        return homeConfigVersion;
+    }
+
+    public boolean hasSavedHomeSite() {
+        return !homeSitePreference.isEmpty()
+                && getSource(Hawk.get(homeSitePreference, "")) != null;
+    }
+
     private void parseJson(String apiUrl, String jsonStr) {
+        homeConfigVersion = MD5.encode(apiUrl + "\n" + jsonStr);
+        homeSitePreference = "home_site_" + MD5.encode(apiUrl);
         resetConfigData();
         JsonObject infoJson = gson.fromJson(jsonStr, JsonObject.class);
         // spider
@@ -780,14 +876,24 @@ public class ApiConfig {
             sourceBeanList.put(siteKey, sb);
         }
         if (sourceBeanList != null && sourceBeanList.size() > 0) {
-            String home = Hawk.get(HawkConfig.HOME_API, "");
+            String home = Hawk.get(homeSitePreference, "");
+            if (home.isEmpty() && !Hawk.contains("home_site_migrated")) {
+                home = Hawk.get(HawkConfig.HOME_API, "");
+                Hawk.put("home_site_migrated", true);
+                if (getSource(home) != null) Hawk.put(homeSitePreference, home);
+            }
             SourceBean sh = getSource(home);
             if (sh == null) {
-                assert firstSite != null;
-                setSourceBean(firstSite);
+                mHomeSource = firstSite;
+                for (SourceBean source : sourceBeanList.values()) {
+                    if (source.getType() == 0 || source.getType() == 1) {
+                        mHomeSource = source;
+                        break;
+                    }
+                }
             }
             else
-                setSourceBean(sh);
+                mHomeSource = sh;
         }
         // 需要使用vip解析的flag
         vipParseFlags = DefaultConfig.safeJsonStringList(infoJson, "flags");
@@ -1467,6 +1573,60 @@ public class ApiConfig {
         }
     }
 
+    public void warmSearchSpiders() {
+        final ArrayList<SourceBean> sources = new ArrayList<>(sourceBeanList.values());
+        final SourceBean home = getHomeSourceBean();
+        final Set<String> sharedSpiderApis = new HashSet<>();
+        Set<String> spiderApis = new HashSet<>();
+        for (SourceBean source : sources) {
+            if (source == null || source.getType() != 3) continue;
+            String spiderApiKey = source.getJar() + "|" + source.getApi();
+            if (!spiderApis.add(spiderApiKey)) sharedSpiderApis.add(spiderApiKey);
+        }
+        configLoadExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                LOG.i("echo-warm-spider start");
+                int eligibleCount = 0;
+                for (SourceBean source : sources) {
+                    if (source == null || source.getType() != 3 || !source.isSearchable()) continue;
+                    if (home != null && TextUtils.equals(home.getKey(), source.getKey())) continue;
+                    // 同类 Spider 可能通过静态状态保存 ext，不能在后台预热时交替初始化。
+                    if (sharedSpiderApis.contains(source.getJar() + "|" + source.getApi())) continue;
+                    if (eligibleCount >= 10) break;
+                    eligibleCount++;
+                    String warmKey = source.getKey() + "|" + source.getApi() + "|" + source.getJar() + "|" + source.getExt();
+                    synchronized (warmedSearchSpiderKeys) {
+                        if (warmedSearchSpiderKeys.contains(warmKey)) continue;
+                        warmedSearchSpiderKeys.add(warmKey);
+                    }
+                    try {
+//                        LOG.i("echo-warm-spider load:" + warmKey);
+                        getCSP(source);
+                    } catch (Throwable th) {
+                        LOG.e("echo-warm-search-spider-error " + source.getKey() + ":" + th.getMessage());
+                    }
+                }
+            }
+        });
+    }
+
+    private String readAsset(String path) {
+        if (TextUtils.isEmpty(path)) return null;
+        try (InputStream in = App.getInstance().getAssets().open(path)) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            int length;
+            while ((length = in.read(buffer)) != -1) {
+                out.write(buffer, 0, length);
+            }
+            return out.toString("UTF-8");
+        } catch (Throwable th) {
+            LOG.e("读取内置配置失败: " + path, th);
+            return null;
+        }
+    }
+
     public Spider getPyCSP(String url) {
         currentLivePyKey = MD5.string2MD5(url);
         currentLiveSpider = url;
@@ -1641,11 +1801,13 @@ public class ApiConfig {
         void fail(int code, String msg);
     }
 
+    public static final String PUSH_FALLBACK_KEY = "push_fallback";
+
     public SourceBean getSource(String key) {
         if (!sourceBeanList.containsKey(key)) {
-            if ("push_agent".equals(key)) {
+            if ("push_agent".equals(key) || PUSH_FALLBACK_KEY.equals(key)) {
                 SourceBean sourceBean = new SourceBean();
-                sourceBean.setKey("push_agent");
+                sourceBean.setKey(key);
                 sourceBean.setName("推送");
                 sourceBean.setType(-1);
                 return sourceBean;
@@ -1657,6 +1819,7 @@ public class ApiConfig {
 
     public void setSourceBean(SourceBean sourceBean) {
         this.mHomeSource = sourceBean;
+        if (!homeSitePreference.isEmpty()) Hawk.put(homeSitePreference, sourceBean.getKey());
         Hawk.put(HawkConfig.HOME_API, sourceBean.getKey());
     }
 
@@ -1675,12 +1838,17 @@ public class ApiConfig {
     public List<SourceBean> getSourceBeanList() {
         return new ArrayList<>(sourceBeanList.values());
     }
+
+    /**
+     * 按「后端」去重后的站点列表，规则见 {@link com.github.tvbox.osc.util.SourceDedupe}。
+     * 搜索、换源、首页站源切换都用这份列表，避免同一采集站被重复请求。
+     */
+    public List<SourceBean> getDedupedSourceBeanList() {
+        return com.github.tvbox.osc.util.SourceDedupe.dedupe(new ArrayList<>(sourceBeanList.values()));
+    }
+
     public List<SourceBean> getSwitchSourceBeanList() {
-        List<SourceBean> filteredList = new ArrayList<>();
-        for (SourceBean bean : sourceBeanList.values()) {
-            filteredList.add(bean);
-        }
-        return filteredList;
+        return getDedupedSourceBeanList();
     }
 
     private List<SourceBean> searchSourceBeanList;
@@ -1688,7 +1856,7 @@ public class ApiConfig {
         if(searchSourceBeanList.isEmpty()){
             LOG.i("echo-第一次getSearchSourceBeanList");
             searchSourceBeanList = new ArrayList<>();
-            for (SourceBean bean : sourceBeanList.values()) {
+            for (SourceBean bean : getDedupedSourceBeanList()) {
                 if (bean.isSearchable()) {
                     searchSourceBeanList.add(bean);
                 }
@@ -1707,6 +1875,31 @@ public class ApiConfig {
 
     public SourceBean getHomeSourceBean() {
         return mHomeSource == null ? emptyHome : mHomeSource;
+    }
+
+    /**
+     * 随机挑一个直连采集站（type 0/1）作为主页源候选。
+     *
+     * <p>只在去重后的直连站里挑：这些站不需要加载 jar，首页内容稳定可出；
+     * 爬虫站首切要下载 jar，慢且容易超时，不适合随机落点。
+     * {@code excludeKey} 为当前站 key（可为 null），避免随机到原站点。
+     * 没有候选时返回 null。
+     */
+    public SourceBean getRandomDirectSourceBean(String excludeKey) {
+        ArrayList<SourceBean> candidates = new ArrayList<>();
+        for (SourceBean bean : getDedupedSourceBeanList()) {
+            if (bean.getType() != 0 && bean.getType() != 1) {
+                continue;
+            }
+            if (excludeKey != null && excludeKey.equals(bean.getKey())) {
+                continue;
+            }
+            candidates.add(bean);
+        }
+        if (candidates.isEmpty()) {
+            return null;
+        }
+        return candidates.get(RANDOM.nextInt(candidates.size()));
     }
 
     public List<LiveChannelGroup> getChannelGroupList() {
@@ -1794,6 +1987,9 @@ public class ApiConfig {
         jarLoader.clear();
         pyLoader.clear();
         jsLoader.clear();
+        synchronized (warmedSearchSpiderKeys) {
+            warmedSearchSpiderKeys.clear();
+        }
     }
 
     public void clearSpiderCache() {

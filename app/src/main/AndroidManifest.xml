@@ -66,6 +66,22 @@
             android:name=".ui.activity.SettingActivity"
             android:screenOrientation="sensorLandscape" />
         <activity
+            android:name=".ui.activity.ConfigManageActivity"
+            android:screenOrientation="sensorLandscape" />
+        <activity
+            android:name=".ui.activity.IndexSiteManageActivity"
+            android:screenOrientation="sensorLandscape" />
+        <activity
+            android:name=".ui.activity.FinderActivity"
+            android:screenOrientation="sensorLandscape" />
+        <activity
+            android:name=".ui.activity.CacheActivity"
+            android:screenOrientation="sensorLandscape" />
+        <activity
+            android:name=".ui.activity.LocalPlayActivity"
+            android:screenOrientation="sensorLandscape"
+            android:theme="@style/AppTheme.NoActionBar" />
+        <activity
             android:name=".ui.activity.HistoryActivity"
             android:screenOrientation="sensorLandscape" />
         <activity
@@ -73,9 +89,6 @@
             android:screenOrientation="sensorLandscape" />
         <activity
             android:name=".ui.activity.LocalFileActivity"
-            android:screenOrientation="sensorLandscape" />
-        <activity
-            android:name=".ui.activity.TransferActivity"
             android:screenOrientation="sensorLandscape" />
 
         <service

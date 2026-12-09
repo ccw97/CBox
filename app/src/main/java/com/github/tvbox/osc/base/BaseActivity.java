@@ -17,8 +17,10 @@ import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.content.PermissionChecker;
 
 import com.github.tvbox.osc.R;
+import com.github.tvbox.osc.api.ApiConfig;
 import com.github.tvbox.osc.callback.EmptyCallback;
 import com.github.tvbox.osc.callback.LoadingCallback;
+import com.github.tvbox.osc.server.LanRemote;
 import com.github.tvbox.osc.util.AppManager;
 import com.kingja.loadsir.callback.Callback;
 import com.kingja.loadsir.core.LoadService;
@@ -44,6 +46,8 @@ public abstract class BaseActivity extends AppCompatActivity implements CustomAd
     private LoadService mLoadService;
 
     private static float screenRatio = -100.0f;
+    private int stableLandscapeWidth;
+    private int stableLandscapeHeight;
     private final Runnable refreshAutoSizeRunnable = new Runnable() {
         @Override
         public void run() {
@@ -62,6 +66,12 @@ public abstract class BaseActivity extends AppCompatActivity implements CustomAd
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
         try {
+            if (useStableLandscapeSize()) {
+                DisplayMetrics metrics = new DisplayMetrics();
+                getWindowManager().getDefaultDisplay().getRealMetrics(metrics);
+                stableLandscapeWidth = Math.max(metrics.widthPixels, metrics.heightPixels);
+                stableLandscapeHeight = Math.min(metrics.widthPixels, metrics.heightPixels);
+            }
             if (screenRatio < 0) {
                 DisplayMetrics dm = new DisplayMetrics();
                 getWindowManager().getDefaultDisplay().getMetrics(dm);
@@ -121,6 +131,7 @@ public abstract class BaseActivity extends AppCompatActivity implements CustomAd
 
     @Override
     protected void onPause() {
+        LanRemote.get().focus(getWindow(), false);
         super.onPause();
         getWindow().getDecorView().removeCallbacks(refreshAutoSizeRunnable);
         getWindow().getDecorView().removeCallbacks(hideSysBarRunnable);
@@ -129,6 +140,7 @@ public abstract class BaseActivity extends AppCompatActivity implements CustomAd
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        LanRemote.get().focus(getWindow(), hasFocus);
         if (hasFocus) {
             hideSysBar();
             if (shouldRefreshAutoSize()) {
@@ -138,6 +150,10 @@ public abstract class BaseActivity extends AppCompatActivity implements CustomAd
     }
 
     protected boolean shouldRefreshAutoSize() {
+        return false;
+    }
+
+    protected boolean useStableLandscapeSize() {
         return false;
     }
 
@@ -177,6 +193,10 @@ public abstract class BaseActivity extends AppCompatActivity implements CustomAd
     @Override
     public Resources getResources() {
         if (Looper.myLooper() == Looper.getMainLooper()) {
+            if (stableLandscapeHeight > 0) {
+                AutoSizeConfig.getInstance().setScreenWidth(stableLandscapeWidth)
+                        .setScreenHeight(stableLandscapeHeight);
+            }
             AutoSizeCompat.autoConvertDensityOfCustomAdapt(super.getResources(), this);
         }
         return super.getResources();
@@ -210,6 +230,36 @@ public abstract class BaseActivity extends AppCompatActivity implements CustomAd
         if (mLoadService != null) {
             mLoadService.showCallback(LoadingCallback.class);
         }
+    }
+
+    /** Activities can be restored directly after Android has killed the process. */
+    protected void restoreCurrentConfig(Runnable ready, Runnable failed) {
+        ApiConfig api = ApiConfig.get();
+        Runnable deliverReady = () -> runOnUiThread(() -> {
+            if (!isFinishing() && !isDestroyed()) ready.run();
+        });
+        api.loadHomeConfig(new ApiConfig.LoadConfigCallback() {
+            @Override public void success() {
+                String spider = api.getSpider();
+                if (spider == null || spider.isEmpty()) {
+                    deliverReady.run();
+                    return;
+                }
+                api.loadJar(true, spider, new ApiConfig.LoadConfigCallback() {
+                    @Override public void success() { deliverReady.run(); }
+                    @Override public void error(String message) { deliverReady.run(); }
+                    @Override public void notice(String message) {}
+                });
+            }
+
+            @Override public void error(String message) {
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) failed.run();
+                });
+            }
+
+            @Override public void notice(String message) {}
+        }, this);
     }
 
     protected boolean isLoading() {
@@ -271,6 +321,9 @@ public abstract class BaseActivity extends AppCompatActivity implements CustomAd
 
     @Override
     public boolean isBaseOnWidth() {
+        if (stableLandscapeHeight > 0) {
+            return stableLandscapeWidth < 4f * stableLandscapeHeight;
+        }
         return !(screenRatio >= 4.0f);
     }
 

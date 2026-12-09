@@ -50,11 +50,13 @@ public class HistoryHelper {
     }
 
     public static void setApiHistory(String value){
+        if (value == null || value.trim().isEmpty()) return;
         ArrayList<String> history = Hawk.get(HawkConfig.API_HISTORY, new ArrayList<String>());
-        if (!history.contains(value)) {
-            history.add(0, value);
-        }
-        if (history.size() > 30) {
+        if (history == null) history = new ArrayList<>();
+        if (!history.isEmpty() && value.equals(history.get(0))) return;
+        history.remove(value);
+        history.add(0, value);
+        while (history.size() > 30) {
             history.remove(30);
         }
         Hawk.put(HawkConfig.API_HISTORY, history);

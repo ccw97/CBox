@@ -3,21 +3,16 @@ package com.github.tvbox.osc.ui.activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
-import android.view.View;
-import android.widget.ImageView;
 import android.widget.TextView;
 
 import com.github.tvbox.osc.R;
 import com.github.tvbox.osc.base.BaseActivity;
 import com.github.tvbox.osc.receiver.PushReceiver;
-import com.github.tvbox.osc.server.ControlManager;
-import com.github.tvbox.osc.ui.tv.QRCodeGen;
-
-import me.jessyan.autosize.utils.AutoSizeUtils;
+import com.github.tvbox.osc.server.LanRemote;
+import com.github.tvbox.osc.server.LanRemoteDialog;
 
 public class PushActivity extends BaseActivity {
-    private ImageView ivQRCode;
-    private TextView tvAddress;
+    private boolean prompted;
 
     @Override
     protected int getLayoutResID() {
@@ -26,40 +21,28 @@ public class PushActivity extends BaseActivity {
 
     @Override
     protected void init() {
-        initView();
-        initData();
-    }
-
-    private void initView() {
-        ivQRCode = findViewById(R.id.ivQRCode);
-        tvAddress = findViewById(R.id.tvAddress);
-        refreshQRCode();
-        findViewById(R.id.pushLocal).setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                try {
-                    ClipboardManager manager = (ClipboardManager) PushActivity.this.getSystemService(Context.CLIPBOARD_SERVICE);
-                    if (manager != null) {
-                        if (manager.hasPrimaryClip() && manager.getPrimaryClip() != null && manager.getPrimaryClip().getItemCount() > 0) {
-                            ClipData.Item addedText = manager.getPrimaryClip().getItemAt(0);
-                            CharSequence text = addedText.coerceToText(PushActivity.this);
-                            if (text != null) PushReceiver.send(PushActivity.this, text.toString().trim());
-                        }
-                    }
-                } catch (Throwable th) {
-
-                }
-            }
+        findViewById(R.id.pushMobile).setOnClickListener(v -> LanRemoteDialog.open(this));
+        findViewById(R.id.pushLocal).setOnClickListener(v -> {
+            ClipboardManager manager = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (manager == null) return;
+            ClipData clip = manager.getPrimaryClip();
+            if (clip == null || clip.getItemCount() == 0) return;
+            CharSequence text = clip.getItemAt(0).coerceToText(this);
+            if (text != null) PushReceiver.send(this, text.toString().trim());
         });
     }
 
-    private void refreshQRCode() {
-        String address = ControlManager.get().getAddress(false);
-        tvAddress.setText(String.format("手机/电脑扫描上方二维码或者直接浏览器访问地址\n%s", address));
-        ivQRCode.setImageBitmap(QRCodeGen.generateBitmap(address+"push.html", AutoSizeUtils.mm2px(this, 300), AutoSizeUtils.mm2px(this, 300), 4));
-    }
-
-    private void initData() {
-
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus) return;
+        TextView mobile = findViewById(R.id.pushMobile);
+        boolean connected = LanRemote.get().isActive();
+        mobile.setText(connected ? "管理手机连接" : "扫码连接手机");
+        if (!prompted) {
+            prompted = true;
+            mobile.requestFocus();
+            if (!connected) LanRemoteDialog.open(this);
+        }
     }
 }

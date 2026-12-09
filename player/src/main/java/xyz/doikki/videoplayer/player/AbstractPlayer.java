@@ -16,6 +16,7 @@ public abstract class AbstractPlayer {
      * 视频/音频开始渲染
      */
     public static final int MEDIA_INFO_RENDERING_START = 3;
+    public static final int MEDIA_INFO_VIDEO_FIRST_FRAME = 10002;
 
     /**
      * 缓冲开始
@@ -140,6 +141,8 @@ public abstract class AbstractPlayer {
      * 获取缓冲百分比
      */
     public abstract int getBufferedPercentage();
+    public long getBufferedDurationMs() { return -1; }
+    public long getWaitThresholdMs(boolean rebuffer) { return -1; }
 
     /**
      * 设置渲染视频的View,主要用于TextureView

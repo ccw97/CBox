@@ -11,6 +11,7 @@ import android.view.WindowManager;
 import androidx.annotation.NonNull;
 
 import com.github.tvbox.osc.R;
+import com.github.tvbox.osc.server.LanRemote;
 
 import xyz.doikki.videoplayer.util.CutoutUtil;
 
@@ -61,5 +62,17 @@ public class BaseDialog extends Dialog {
             uiOptions |= View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY;
             getWindow().getDecorView().setSystemUiVisibility(uiOptions);
         }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        LanRemote.get().focus(getWindow(), hasFocus);
+    }
+
+    @Override
+    protected void onStop() {
+        LanRemote.get().focus(getWindow(), false);
+        super.onStop();
     }
 }
